@@ -1064,8 +1064,9 @@ export default function TournamentDetail() {
               const playerA = getPlayer(match.playerAId);
               const playerB = getPlayer(match.playerBId);
               const slotLabel = knockoutSlotLabels[match.id];
-              const labelA = playerA?.name || slotLabel?.a || 'TBD';
-              const labelB = playerB?.name || slotLabel?.b || 'TBD';
+              const isBye = match.status === 'COMPLETED' && Boolean(match.playerAId) !== Boolean(match.playerBId);
+              const labelA = playerA?.name || (isBye ? 'Bye' : slotLabel?.a || 'TBD');
+              const labelB = playerB?.name || (isBye ? 'Bye' : slotLabel?.b || 'TBD');
               const isEditingThis = editingKnockoutMatchId === match.id && tournament.isLegacy;
 
               return (
@@ -1210,8 +1211,9 @@ export default function TournamentDetail() {
               const playerA = getPlayer(match.playerAId);
               const playerB = getPlayer(match.playerBId);
               const slotLabel = tpSlotLabels[match.id];
-              const labelA = playerA?.name || slotLabel?.a || 'TBD';
-              const labelB = playerB?.name || slotLabel?.b || 'TBD';
+              const isBye = match.status === 'COMPLETED' && Boolean(match.playerAId) !== Boolean(match.playerBId);
+              const labelA = playerA?.name || (isBye ? 'Bye' : slotLabel?.a || 'TBD');
+              const labelB = playerB?.name || (isBye ? 'Bye' : slotLabel?.b || 'TBD');
               return (
                 <Card
                   key={match.id}
