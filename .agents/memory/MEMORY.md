@@ -1,0 +1,1 @@
+- [Consolation compatibility](consolation-bracket-scope.md) — preserve the user's established eight-group format when extending availability.

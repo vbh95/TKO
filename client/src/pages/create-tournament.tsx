@@ -152,7 +152,7 @@ export default function CreateTournament() {
         }
       }
 
-      if (type === "MULTI_STAGE" && enableThirdPlaceBracket) {
+      if (type === "MULTI_STAGE" && groupCount >= 2 && enableThirdPlaceBracket) {
         const playersPerGroup = Math.ceil(validPlayers.length / groupCount);
         const hasThirdPlaceCandidateInEveryGroup = Array.from(
           { length: groupCount },
@@ -194,8 +194,8 @@ export default function CreateTournament() {
           useSets: type === "KNOCKOUT" ? useSets : undefined,
           pointsForWin: (type === "ROUND_ROBIN" || type === "MULTI_STAGE") ? pointsForWin : undefined,
           pointsForLoss: (type === "ROUND_ROBIN" || type === "MULTI_STAGE") ? pointsForLoss : undefined,
-          groupScheduleMode: (type === "ROUND_ROBIN" || type === "MULTI_STAGE") && groupCount >= 4 ? groupScheduleMode : undefined,
-          numberOfBoards: (type === "ROUND_ROBIN" || type === "MULTI_STAGE") && groupCount >= 4 && groupScheduleMode === 'board_rotation' ? groupNumBoards : undefined,
+          groupScheduleMode: (type === "ROUND_ROBIN" || type === "MULTI_STAGE") && groupCount >= (type === "MULTI_STAGE" ? 2 : 4) ? groupScheduleMode : undefined,
+          numberOfBoards: (type === "ROUND_ROBIN" || type === "MULTI_STAGE") && groupCount >= (type === "MULTI_STAGE" ? 2 : 4) && groupScheduleMode === 'board_rotation' ? groupNumBoards : undefined,
           enableThirdPlaceBracket: type === "MULTI_STAGE" && groupCount >= 2 && enableThirdPlaceBracket ? true : undefined,
           thirdPlaceBestOfByRound: type === "MULTI_STAGE" && groupCount >= 2 && enableThirdPlaceBracket ? {
             ...(showTpQF ? { quarterFinal: tpQfBestOf } : {}),
@@ -349,7 +349,7 @@ export default function CreateTournament() {
                       </Select>
                     </div>
 
-                    {groupCount >= 4 && (
+                    {groupCount >= (type === "MULTI_STAGE" ? 2 : 4) && (
                       <div className="space-y-2">
                         <Label htmlFor="groupScheduleMode">Board Schedule Mode</Label>
                         <Select
@@ -430,7 +430,7 @@ export default function CreateTournament() {
                       </div>
                     )}
 
-                    {groupCount >= 4 && groupScheduleMode === 'board_rotation' && (
+                    {groupCount >= (type === "MULTI_STAGE" ? 2 : 4) && groupScheduleMode === 'board_rotation' && (
                       <div className="space-y-2">
                         <Label htmlFor="groupNumBoards">Number of Boards</Label>
                         <Select
@@ -441,7 +441,7 @@ export default function CreateTournament() {
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            {[2, 3, 4, 6, 8].map(n => (
+                            {(type === "MULTI_STAGE" ? [1, 2, 3, 4, 6, 8] : [2, 4, 6, 8]).map(n => (
                               <SelectItem key={n} value={n.toString()}>{n} Board{n > 1 ? 's' : ''}</SelectItem>
                             ))}
                           </SelectContent>

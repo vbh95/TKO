@@ -360,7 +360,7 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
 
   const promotedPerGroup = settings?.promotedPerGroup ?? 2;
   const mainQualifierCount = groupCount * promotedPerGroup;
-  const hasMainBracketByes = mainQualifierCount > firstRoundMatches.length;
+  const hasMainBracketByes = mainQualifierCount < firstRoundMatches.length * 2;
   let activePairings: Pairing[];
   if (hasMainBracketByes) {
     const fullMatchCount = mainQualifierCount - firstRoundMatches.length;
@@ -712,6 +712,14 @@ async function advanceThirdPlaceMatch(
   if (updated.boardNumber) {
     emitBoardMatchUpdate(tournamentId, updated.boardNumber, updated);
   }
+  // A corrected/reset earlier result also invalidates any dependent winner.
+  await advanceThirdPlaceMatch(
+    tournamentId,
+    matches.map(match => match.id === updated.id ? { ...match, ...updated } : match),
+    updated.id,
+    null,
+    shareToken,
+  );
   return updated;
 }
 
@@ -2180,7 +2188,7 @@ export async function registerRoutes(
             match.tournamentId,
             koOnly,
             match.id,
-            match.winnerId,
+            winnerId,
             tournamentData?.shareToken || null,
           );
         } else {
@@ -2252,6 +2260,8 @@ export async function registerRoutes(
           !!(tournament.settings as any)?.enableThirdPlaceBracket,
         )) {
           await storage.updateTournament(match.tournamentId, { status: "COMPLETED" });
+        } else if (match.roundKey.startsWith('TP_') && tournament.status === "COMPLETED") {
+          await storage.updateTournament(match.tournamentId, { status: "IN_PROGRESS" });
         }
       }
     } catch (completeError) {
@@ -2505,7 +2515,10 @@ export async function registerRoutes(
       const sortedGroups = groupsList.sort((a, b) => a.name.localeCompare(b.name));
       const isKnockoutOnly = sortedGroups.length === 0;
       const boardSettings = (tournament.settings as any) || {};
-      const isBoardRotation = !isKnockoutOnly && boardSettings.groupScheduleMode === 'board_rotation';
+      const isBoardRotation = !isKnockoutOnly &&
+        boardSettings.groupScheduleMode === 'board_rotation' &&
+        boardSettings.numberOfBoards > 0 &&
+        sortedGroups.length === boardSettings.numberOfBoards * 2;
 
       // Determine the primary group for this board.
       // Board rotation: two groups per board, Board K → groups[2K-2] and groups[2K-1].
@@ -3001,6 +3014,8 @@ export async function registerRoutes(
             !!settings.enableThirdPlaceBracket,
           )) {
             await storage.updateTournament(tournamentId, { status: "COMPLETED" });
+          } else if (match.roundKey.startsWith('TP_') && tournament?.status === "COMPLETED") {
+            await storage.updateTournament(tournamentId, { status: "IN_PROGRESS" });
           }
         } catch (completeError) {
           console.error("Scorer auto-complete error (non-fatal):", completeError);

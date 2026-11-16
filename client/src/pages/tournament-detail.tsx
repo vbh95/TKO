@@ -760,14 +760,16 @@ export default function TournamentDetail() {
     const tpFirstRound = tpMatchData[0];
     if (!tpFirstRound || groups.length === 0) return labels;
     const matchRefs: Record<number, string> = {};
+    const fullMatches = groups.length - tpFirstRound.matches.length;
     tpFirstRound.matches.forEach((match: any, idx: number) => {
-      const grpA = groups[idx * 2];
-      const grpB = groups[idx * 2 + 1];
+      const isFullMatch = idx < fullMatches;
+      const grpA = groups[isFullMatch ? idx * 2 : fullMatches + idx];
+      const grpB = isFullMatch ? groups[idx * 2 + 1] : undefined;
       labels[match.id] = {
         a: grpA ? `3rd ${grpA.name}` : 'TBD',
-        b: grpB ? `3rd ${grpB.name}` : 'TBD',
+        b: grpB ? `3rd ${grpB.name}` : 'Bye',
       };
-      matchRefs[match.id] = `TP_QF ${idx + 1}`;
+      matchRefs[match.id] = `${tpFirstRound.roundKey} ${idx + 1}`;
     });
     for (let r = 1; r < tpMatchData.length; r++) {
       const prevMatches = tpMatchData[r - 1].matches;
