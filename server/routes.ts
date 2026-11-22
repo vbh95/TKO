@@ -2661,6 +2661,9 @@ export async function registerRoutes(
       if (match.status !== 'PENDING') {
         return res.status(400).json({ message: "Match is not in PENDING status" });
       }
+      if (!match.playerAId || !match.playerBId) {
+        return res.status(400).json({ message: "Both players must be determined before starting the match" });
+      }
 
       const [allMatches, boardGroups, startTournament] = await Promise.all([
         storage.getMatchesByTournamentId(tournamentId),
@@ -2694,6 +2697,16 @@ export async function registerRoutes(
 
       if (!isGroupMatch && !isGuestGroupMatch && !isKnockoutOnBoard) {
         return res.status(403).json({ message: "Match is not assigned to this board" });
+      }
+
+      const schedulingSettings = startTournament?.settings as TournamentSettings | undefined;
+      if (match.stage === 'KNOCKOUT' &&
+          sortedGroups.length === 2 &&
+          schedulingSettings?.enableThirdPlaceBracket &&
+          schedulingSettings.groupScheduleMode !== 'board_rotation' &&
+          allMatches.some(m => m.stage === 'KNOCKOUT' &&
+            m.boardNumber === boardNumber && m.order < match.order && m.status !== 'COMPLETED')) {
+        return res.status(400).json({ message: "Complete the earlier knockout match on this board first" });
       }
 
       // Build list of all matches on this board to check for concurrent in-progress matches
@@ -3858,7 +3871,10 @@ export async function registerRoutes(
     }
   });
 
-  backfillKnockoutScorers();
+  // Allow development verification without touching saved scorer assignments.
+  if (!process.argv.includes("--skip-startup-scorer-backfill")) {
+    backfillKnockoutScorers();
+  }
 
   return httpServer;
 }

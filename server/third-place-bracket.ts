@@ -203,10 +203,10 @@ export function getThirdPlaceBoardNumber(
     }
     return (roundMatchIndex % boards) + 1;
   }
-  // In standard scheduling, keep consolation play on the final group board.
-  // This reserves Board 1 for the main final when a two-group tournament has
-  // one board per group, while the group-count itself remains the board limit.
-  return Math.max(1, groupCount);
+  // Two standard group boards: SF1 -> main final on Board 1,
+  // SF2 -> consolation final on Board 2. Preserve other layouts.
+  if (groupCount === 2 && settings.groupScheduleMode !== "board_rotation") return 2;
+  return (roundMatchIndex % Math.max(1, groupCount)) + 1;
 }
 
 export function getThirdPlaceQualifierIds(

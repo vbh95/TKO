@@ -31,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { useSocket } from "@/hooks/use-socket";
 import { useToast } from "@/hooks/use-toast";
+import { subscribeToScorerUpdates } from "@/lib/scorer-updates";
 
 interface BoardData {
   tournament: {
@@ -694,22 +695,17 @@ export default function ScorerPage() {
     }
   }, [data, view, activeMatchId]);
 
-  useEffect(() => {
-    const cleanup1 = on("connect", () => {
-      setIsConnected(true);
-      if (data?.accessToken) {
-        joinScorer(data.accessToken);
-        joinBoard(tournamentId, boardNumber);
-      }
-      refetch();
-    });
-    const cleanup2 = on("disconnect", () => setIsConnected(false));
-    const cleanup3 = on("match:updated", () => {
-      refetch();
-    });
-    setIsConnected(socket.connected);
-    return () => { cleanup1(); cleanup2(); cleanup3(); };
-  }, [on, socket, refetch, data?.accessToken, tournamentId, boardNumber, joinScorer, joinBoard]);
+  useEffect(() => subscribeToScorerUpdates({
+    on,
+    connected: socket.connected,
+    setConnected: setIsConnected,
+    refetch,
+    accessToken: data?.accessToken,
+    joinScorer,
+    joinBoard,
+    tournamentId,
+    boardNumber,
+  }), [on, socket, refetch, data?.accessToken, tournamentId, boardNumber, joinScorer, joinBoard]);
 
   const startMatchMutation = useMutation({
     mutationFn: async (matchId: number) => {

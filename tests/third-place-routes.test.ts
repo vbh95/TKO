@@ -37,7 +37,8 @@ const bundle = await build({
   }],
 });
 
-async function harness() {
+async function harness(options: { skipStartupBackfill?: boolean } = {}) {
+  const maintenance = { scans: 0 };
   const rows: Record<string, any[]> = {
     tournaments: [], players: [], groups: [], memberships: [], matches: [],
   };
@@ -58,7 +59,7 @@ async function harness() {
   };
   const storage = new Proxy({
     sessionStore: undefined,
-    getAllTournaments: async () => [],
+    getAllTournaments: async () => { maintenance.scans++; return []; },
     createTournament: async (value: any) => insert("tournaments", value),
     createPlayer: async (value: any) => insert("players", value),
     createGroup: async (value: any) => insert("groups", value),
@@ -90,7 +91,13 @@ async function harness() {
       if (method !== "use") handlers.set(`${method} ${path}`, callbacks.at(-1)!);
     },
   ]));
-  await module.exports.registerRoutes({}, app);
+  const originalArgs = process.argv;
+  try {
+    if (options.skipStartupBackfill) process.argv = [...process.argv, "--skip-startup-scorer-backfill"];
+    await module.exports.registerRoutes({}, app);
+  } finally {
+    process.argv = originalArgs;
+  }
   const request = async (method: string, path: string, body: any, params = {}, boardSession?: any, allowError = false) => {
     const handler = handlers.get(`${method} ${path}`);
     assert.ok(handler, `missing route ${path}`);
@@ -104,8 +111,13 @@ async function harness() {
     assert.ok(allowError || res.code < 400, `${path}: ${res.code} ${JSON.stringify(res.data)}`);
     return res.data;
   };
-  return { rows, request, events };
+  return { rows, request, events, maintenance };
 }
+
+test("safe development startup skips saved-scorer backfill", async () => {
+  const { maintenance } = await harness({ skipStartupBackfill: true });
+  assert.equal(maintenance.scans, 0, "startup does not even scan tournaments for maintenance");
+});
 
 test("invalid consolation setup is rejected before creating records", async () => {
   for (const groupCount of [1, 2, 3]) {
@@ -178,6 +190,79 @@ test("correcting and resetting consolation results clears dependent winners only
   mainResults.map(({ scorerId, scorerName, ...m }) => m));
 });
 
+test("two scorer boards keep SF1 -> main final and SF2 -> consolation final across reloads", async () => {
+  const { rows, request, events } = await harness();
+  await request("post", api.tournaments.create.path, {
+    name: "Two-board scheduling regression", type: "MULTI_STAGE", randomize: false,
+    playerNames: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+    settings: {
+      groupCount: 2, seeded: true, groupScheduleMode: "standard",
+      groupBestOf: 3, enableThirdPlaceBracket: true,
+      knockoutBestOfByRound: { semiFinal: 7, final: 9 },
+      thirdPlaceBestOfByRound: { final: 7 },
+    },
+  });
+  const session = (boardNumber: number) => ({ tournamentId: 1, boardNumber });
+  const boardData = (boardNumber: number) =>
+    request("get", "/api/scorer/board-data", {}, {}, session(boardNumber));
+  const start = (match: any, boardNumber: number, allowError = false) =>
+    request("post", "/api/scorer/matches/:matchId/start", {},
+      { matchId: `${match.id}` }, session(boardNumber), allowError);
+  const finish = (match: any, boardNumber: number) =>
+    request("put", "/api/scorer/matches/:matchId", {
+      scoreA: Math.ceil(match.bestOf / 2), scoreB: 0,
+    }, { matchId: `${match.id}` }, session(boardNumber));
+
+  for (const match of rows.matches.filter(m => m.stage === "GROUP")) {
+    const board = rows.groups.findIndex(g => g.id === match.groupId) + 1;
+    await start(match, board);
+    await finish(match, board);
+  }
+  const semis = rows.matches.filter(m => m.roundKey === "SF");
+  const mainFinal = rows.matches.find(m => m.roundKey === "F");
+  const consolationFinal = rows.matches.find(m => m.roundKey === "TP_F");
+  assert.deepEqual(semis.map(m => m.boardNumber), [1, 2]);
+  assert.equal(mainFinal.boardNumber, 1);
+  assert.equal(consolationFinal.boardNumber, 2);
+  const board1 = await boardData(1);
+  const board2 = await boardData(2);
+  assert.deepEqual(board1.matches.filter(m => m.stage === "KNOCKOUT").map(m => m.id),
+    [semis[0].id, mainFinal.id]);
+  assert.deepEqual(board2.matches.filter(m => m.stage === "KNOCKOUT").map(m => m.id),
+    [semis[1].id, consolationFinal.id]);
+  assert.match((await start(mainFinal, 1, true)).message, /Both players/);
+  assert.equal(mainFinal.status, "PENDING");
+  await start(semis[0], 1);
+  await finish(semis[0], 1);
+  assert.match((await start(mainFinal, 1, true)).message, /Both players/);
+  assert.equal(mainFinal.status, "PENDING", "the main final cannot start after just one semifinal");
+  const waitingBoard1 = await boardData(1);
+  assert.ok(waitingBoard1.matches.some(m => m.id === mainFinal.id && m.status === "PENDING"));
+  assert.match((await start(consolationFinal, 2, true)).message, /earlier knockout match/);
+  assert.equal(consolationFinal.status, "PENDING", "Board 2 must play semifinal 2 before its consolation final");
+  await start(semis[1], 2);
+  await finish(semis[1], 2);
+  assert.ok(mainFinal.playerAId && mainFinal.playerBId);
+  assert.ok(events.some(e => e.type === "board" && e.args[1] === 1 &&
+    e.args[2]?.id === mainFinal.id), "the other board receives the newly ready main final");
+  const readyBoard1 = await boardData(1);
+  const readyBoard2 = await boardData(2);
+  const unchanged = structuredClone(rows.matches);
+  assert.deepEqual((await boardData(1)).matches, readyBoard1.matches, "Board 1 recovers the same assignment on reload");
+  assert.deepEqual((await boardData(2)).matches, readyBoard2.matches, "Board 2 recovers the same assignment on reload");
+  assert.deepEqual(rows.matches, unchanged, "reloading the scorer does not reassign matches");
+  assert.match((await start(consolationFinal, 1, true)).message, /not assigned/);
+  assert.match((await start(mainFinal, 2, true)).message, /not assigned/);
+  await start(mainFinal, 1);
+  await start(consolationFinal, 2);
+  await finish(mainFinal, 1);
+  assert.equal(rows.tournaments[0].status, "IN_PROGRESS");
+  await finish(consolationFinal, 2);
+  assert.equal(rows.tournaments[0].status, "COMPLETED");
+  assert.equal((await boardData(1)).matches.filter(m => m.status !== "COMPLETED").length, 0);
+  assert.equal((await boardData(2)).matches.filter(m => m.status !== "COMPLETED").length, 0);
+});
+
 for (let groupCount = 2; groupCount <= 8; groupCount++) {
   for (const rotation of [false, true]) {
     for (const resultMode of ["admin", "scorer"] as const) {
@@ -235,8 +320,8 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
         for (const match of tp) {
           assert.ok(match.boardNumber >= 1 && match.boardNumber <= groupCount);
           if (!rotation) {
-            assert.equal(match.boardNumber, groupCount,
-              "standard schedules reserve consolation matches for the final group board");
+            const sameRound = tp.filter(m => m.roundKey === match.roundKey);
+            assert.equal(match.boardNumber, groupCount === 2 ? 2 : sameRound.indexOf(match) + 1);
           }
         }
         if (groupCount === 8 && rotation) {
@@ -248,7 +333,7 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
           if (match.status === "COMPLETED") continue;
           assert.ok(match.playerAId && match.playerBId, `main ${match.roundKey} is playable`);
           await result(match);
-          if (groupCount === 2 && !rotation && match.roundKey === "SF" && match.order === 12) {
+          if (groupCount === 2 && !rotation && match === main.find(m => m.roundKey === "SF")) {
             const board1 = await request("get", "/api/scorer/board-data", {}, {}, {
               tournamentId: rows.tournaments[0].id, boardNumber: 1,
             });
