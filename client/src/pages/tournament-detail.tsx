@@ -884,15 +884,23 @@ export default function TournamentDetail() {
     try {
       await apiRequest("PATCH", `/api/tournaments/${tournamentId}/matches/${matchId}/board`, { boardNumber });
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
-      toast({ title: boardNumber ? `Sent to Board ${boardNumber}` : "Board assignment cleared" });
-    } catch {
-      toast({ title: "Error", description: "Failed to assign board.", variant: "destructive" });
+      toast({ title: boardNumber ? `Sent to Board ${boardNumber}` : "Default board restored" });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: error instanceof Error ? error.message : "Failed to assign board.",
+        variant: "destructive",
+      });
     }
   };
 
   const sortedGroupsForBoards = (() => {
     const allSorted = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
-    if (settings.groupScheduleMode === 'board_rotation' && settings.numberOfBoards) {
+    if (
+      settings.groupScheduleMode === 'board_rotation' &&
+      settings.numberOfBoards &&
+      allSorted.length === settings.numberOfBoards * 2
+    ) {
       const n = settings.numberOfBoards as number;
       return Array.from({ length: n }, (_, i) => allSorted[i % allSorted.length]);
     }
@@ -903,6 +911,58 @@ export default function TournamentDetail() {
     if (!groupId) return null;
     const idx = sortedGroupsForBoards.findIndex((g: any) => g.id === groupId);
     return idx >= 0 ? idx + 1 : null;
+  };
+  const renderKnockoutBoardControl = (
+    match: any,
+    playerAName: string,
+    playerBName: string,
+    bracketName: string,
+  ) => {
+    if (match.status !== "PENDING") {
+      return match.boardNumber ? (
+        <Badge variant="outline" className="text-xs gap-1">
+          <Monitor className="w-3 h-3" /> Board {match.boardNumber}
+        </Badge>
+      ) : null;
+    }
+    if (numBoards <= 1 || tournament.isLegacy || !match.playerAId || !match.playerBId) {
+      return match.boardNumber ? (
+        <Badge variant="outline" className="text-xs gap-1">
+          <Monitor className="w-3 h-3" /> Board {match.boardNumber}
+        </Badge>
+      ) : null;
+    }
+
+    return (
+      <Select
+        value={match.boardNumber ? String(match.boardNumber) : "default"}
+        onValueChange={(value) => {
+          const board = value === "default" ? null : parseInt(value, 10);
+          setPendingBoardAssign({
+            matchId: match.id,
+            boardNumber: board,
+            playerAName,
+            playerBName,
+            groupName: bracketName,
+          });
+        }}
+      >
+        <SelectTrigger
+          className="h-7 w-auto text-xs gap-1 px-2 border-green-400 text-green-600"
+          onClick={(event) => event.stopPropagation()}
+          data-testid={`select-board-${match.id}`}
+        >
+          <Monitor className="w-3 h-3" />
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="default">Default</SelectItem>
+          {Array.from({ length: numBoards }, (_, index) => index + 1).map(board => (
+            <SelectItem key={board} value={String(board)}>Board {board}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    );
   };
 
   const renderGroupMatches = () => (
@@ -1158,6 +1218,7 @@ export default function TournamentDetail() {
                         />
                       </div>
                       <div className="flex items-center gap-2">
+                        {renderKnockoutBoardControl(match, labelA, labelB, "Main knockout")}
                         {match.status === 'COMPLETED' && !tournament.isLegacy && (
                           <Button
                             size="icon"
@@ -1275,6 +1336,7 @@ export default function TournamentDetail() {
                         />
                       </div>
                       <div className="flex items-center gap-2">
+                        {renderKnockoutBoardControl(match, labelA, labelB, "3rd Place Consolation")}
                         {match.status === 'COMPLETED' && !tournament.isLegacy && (
                           <Button
                             size="icon"
@@ -2272,12 +2334,12 @@ export default function TournamentDetail() {
               <AlertDialogTitle>
                 {pendingBoardAssign?.boardNumber
                   ? `Send match to Board ${pendingBoardAssign.boardNumber}`
-                  : "Clear board assignment"}
+                  : "Restore default board"}
               </AlertDialogTitle>
               <AlertDialogDescription>
                 {pendingBoardAssign?.boardNumber
-                  ? `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will be queued as the next match on Board ${pendingBoardAssign.boardNumber}'s scorer tablet.`
-                  : `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will be removed from the Next Up queue and return to unassigned.`}
+                  ? `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will be assigned to Board ${pendingBoardAssign.boardNumber}. Any match already in progress will remain unchanged.`
+                  : `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will return to its default board assignment.`}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

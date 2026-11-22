@@ -22,6 +22,12 @@ import {
   shouldCompleteTournament,
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
+import {
+  getDefaultKnockoutBoardNumber,
+  getEffectiveMatchBoardNumber,
+  getTournamentBoardCount,
+} from "./board-assignment";
+import { withBoardOperationLocks } from "./board-operation-lock";
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -2051,53 +2057,130 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Match not found" });
       }
 
-      if (match.status !== 'PENDING') {
-        return res.status(400).json({ message: "Only PENDING matches can be reassigned" });
-      }
-
-      if (!match.playerAId || !match.playerBId) {
-        return res.status(400).json({ message: "Cannot assign board until both players are determined" });
-      }
-
       const { boardNumber } = req.body;
-
-      if (match.stage === 'KNOCKOUT' && boardNumber !== null && boardNumber !== 0) {
-        const allMatchesTx = await storage.getMatchesByTournamentId(tournamentId);
-        const groupMatchesTx = allMatchesTx.filter(m => m.groupId !== null);
-        const allGroupsDone = groupMatchesTx.every(m => m.status === 'COMPLETED');
-        if (!allGroupsDone) {
-          return res.status(400).json({ message: "Cannot assign knockout match to a board until all group stage matches are complete" });
-        }
-      }
-      const groups = await storage.getGroupsByTournamentId(tournamentId);
-      const maxBoard = groups.length || 1;
-
-      if (boardNumber !== null && boardNumber !== 0) {
-        if (typeof boardNumber !== 'number' || !Number.isInteger(boardNumber) || boardNumber < 1 || boardNumber > maxBoard) {
-          return res.status(400).json({ message: `Board number must be an integer between 1 and ${maxBoard}, or null/0 to clear` });
-        }
+      const isClearRequest = boardNumber === 0 || boardNumber === null;
+      if (!isClearRequest && (typeof boardNumber !== 'number' || !Number.isInteger(boardNumber))) {
+        return res.status(400).json({ message: "Board number must be an integer, or null/0 to restore the default" });
       }
 
-      const oldBoardNumber = match.boardNumber;
-      const newBoardNumber = (boardNumber === 0 || boardNumber === null) ? null : boardNumber;
-      const updatedMatch = await storage.updateMatch(matchId, { boardNumber: newBoardNumber });
+      const [groups, allMatches] = await Promise.all([
+        storage.getGroupsByTournamentId(tournamentId),
+        storage.getMatchesByTournamentId(tournamentId),
+      ]);
+      const settings = (tournament.settings || {}) as TournamentSettings;
+      const maxBoard = getTournamentBoardCount(groups, settings);
+      if (!isClearRequest && (boardNumber < 1 || boardNumber > maxBoard)) {
+        return res.status(400).json({ message: `Board number must be between 1 and ${maxBoard}, or null/0 to restore the default` });
+      }
+
+      const oldBoardNumber = getEffectiveMatchBoardNumber(match, allMatches, groups, settings);
+      const requestedBoardNumber = isClearRequest ? null : boardNumber as number;
+      const targetBoardNumber = requestedBoardNumber ?? (
+        match.stage === 'KNOCKOUT'
+          ? getDefaultKnockoutBoardNumber(match, allMatches, groups.length, settings)
+          : getEffectiveMatchBoardNumber({ ...match, boardNumber: null }, allMatches, groups, settings)
+      );
+      if (!targetBoardNumber || targetBoardNumber > maxBoard) {
+        return res.status(400).json({ message: "This match has no valid default board assignment" });
+      }
+
+      type AssignmentResult =
+        | { error: { status: number; message: string } }
+        | { retryWithBoard: number }
+        | { updated: NonNullable<typeof match>; targetBoard: number; oldBoard: number | null };
+      let assignment: AssignmentResult | null = null;
+      let oldBoardForLock = oldBoardNumber || targetBoardNumber;
+
+      // If another admin changed this match while this request was waiting for
+      // its board lock, retry with the new source board locked as well.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        assignment = await withBoardOperationLocks(
+          tournamentId,
+          [oldBoardForLock, targetBoardNumber],
+          async (): Promise<AssignmentResult> => {
+            const currentMatch = await storage.getMatch(matchId);
+            if (!currentMatch || currentMatch.tournamentId !== tournamentId) {
+              return { error: { status: 404, message: "Match not found" } };
+            }
+            if (currentMatch.status !== 'PENDING') {
+              return { error: { status: 400, message: "Only PENDING matches can be reassigned" } };
+            }
+            if (!currentMatch.playerAId || !currentMatch.playerBId) {
+              return { error: { status: 400, message: "Cannot assign board until both players are determined" } };
+            }
+
+            const currentMatches = await storage.getMatchesByTournamentId(tournamentId);
+            const currentBoard = getEffectiveMatchBoardNumber(currentMatch, currentMatches, groups, settings);
+            if (currentBoard !== oldBoardForLock) {
+              return { retryWithBoard: currentBoard || targetBoardNumber };
+            }
+            const targetBoard = requestedBoardNumber ?? (
+              currentMatch.stage === 'KNOCKOUT'
+                ? getDefaultKnockoutBoardNumber(currentMatch, currentMatches, groups.length, settings)
+                : getEffectiveMatchBoardNumber(
+                    { ...currentMatch, boardNumber: null },
+                    currentMatches,
+                    groups,
+                    settings,
+                  )
+            );
+            if (!targetBoard || targetBoard > maxBoard) {
+              return { error: { status: 400, message: "This match has no valid default board assignment" } };
+            }
+
+            if (currentMatch.stage === 'KNOCKOUT' && requestedBoardNumber !== null) {
+              const groupMatches = currentMatches.filter(item => item.groupId !== null);
+              if (!groupMatches.every(item => item.status === 'COMPLETED')) {
+                return {
+                  error: {
+                    status: 400,
+                    message: "Cannot assign knockout match to a board until all group stage matches are complete",
+                  },
+                };
+              }
+            }
+
+            const activeMatch = currentMatches.find(item =>
+              item.id !== matchId &&
+              item.status === 'IN_PROGRESS' &&
+              getEffectiveMatchBoardNumber(item, currentMatches, groups, settings) === targetBoard,
+            );
+            if (activeMatch) {
+              return {
+                error: {
+                  status: 409,
+                  message: `Board ${targetBoard} already has a match in progress`,
+                },
+              };
+            }
+
+            const updated = await storage.updateMatch(matchId, {
+              boardNumber: currentMatch.stage === 'KNOCKOUT'
+                ? targetBoard
+                : requestedBoardNumber,
+            });
+            return { updated, targetBoard, oldBoard: currentBoard };
+          },
+        );
+        if (!("retryWithBoard" in assignment)) break;
+        oldBoardForLock = assignment.retryWithBoard;
+      }
+
+      if (!assignment || "retryWithBoard" in assignment) {
+        return res.status(409).json({ message: "Board assignment changed while this request was being processed; please retry" });
+      }
+      if ("error" in assignment) {
+        return res.status(assignment.error.status).json({ message: assignment.error.message });
+      }
+      const updatedMatch = assignment.updated;
 
       const shareToken = tournament.shareToken || null;
       emitMatchUpdate(tournamentId, shareToken, updatedMatch);
-
-      const sortedGroups = groups.sort((a, b) => a.name.localeCompare(b.name));
-      const naturalBoard = match.groupId
-        ? sortedGroups.findIndex(g => g.id === match.groupId) + 1
-        : 0;
-
-      if (naturalBoard > 0) {
-        emitBoardMatchUpdate(tournamentId, naturalBoard, { type: 'board_reassign' });
-      }
-      if (oldBoardNumber && oldBoardNumber !== naturalBoard) {
-        emitBoardMatchUpdate(tournamentId, oldBoardNumber, { type: 'board_reassign' });
-      }
-      if (newBoardNumber && newBoardNumber !== naturalBoard) {
-        emitBoardMatchUpdate(tournamentId, newBoardNumber, { type: 'board_reassign' });
+      const affectedBoards = new Set(
+        [assignment.oldBoard, assignment.targetBoard].filter((value): value is number => Boolean(value)),
+      );
+      for (const affectedBoard of affectedBoards) {
+        emitBoardMatchUpdate(tournamentId, affectedBoard, { type: 'board_reassign' });
       }
 
       res.json(updatedMatch);
@@ -2650,114 +2733,72 @@ export async function registerRoutes(
   app.post('/api/scorer/matches/:matchId/start', isBoardAuthenticated, async (req: any, res) => {
     try {
       const matchId = parseInt(req.params.matchId);
-      const match = await storage.getMatch(matchId);
-      if (!match) return res.status(404).json({ message: "Match not found" });
-
       const { tournamentId, boardNumber } = req.boardSession;
-      if (match.tournamentId !== tournamentId) {
-        return res.status(403).json({ message: "Match does not belong to this tournament" });
-      }
-
-      if (match.status !== 'PENDING') {
-        return res.status(400).json({ message: "Match is not in PENDING status" });
-      }
-      if (!match.playerAId || !match.playerBId) {
-        return res.status(400).json({ message: "Both players must be determined before starting the match" });
-      }
-
-      const [allMatches, boardGroups, startTournament] = await Promise.all([
-        storage.getMatchesByTournamentId(tournamentId),
-        storage.getGroupsByTournamentId(tournamentId),
-        storage.getTournament(tournamentId),
-      ]);
-      const sortedGroups = boardGroups.sort((a, b) => a.name.localeCompare(b.name));
-      const boardGroup = sortedGroups.length > 0 ? sortedGroups[boardNumber - 1] : null;
-
-      const isKnockoutOnly = sortedGroups.length === 0;
-      const isReassignedAway = match.stage === 'GROUP' && match.boardNumber !== null && match.boardNumber !== boardNumber;
-      const isGroupMatch = boardGroup ? (match.groupId === boardGroup.id && !isReassignedAway) : false;
-      const isGuestGroupMatch = match.stage === 'GROUP' && !isGroupMatch && match.boardNumber === boardNumber;
-      const configuredBoards: number | undefined = (startTournament?.settings as any)?.numBoards;
-
-      let isKnockoutOnBoard: boolean;
-      if (isKnockoutOnly && match.stage === 'KNOCKOUT') {
-        const sortedKO = allMatches
-          .filter(m => m.stage === 'KNOCKOUT')
-          .sort((a: any, b: any) => a.order - b.order);
-        const matchesInRound = sortedKO.filter(m => m.roundKey === match.roundKey);
-        const matchIdxInRound = matchesInRound.findIndex(m => m.id === matchId);
-        if (configuredBoards && configuredBoards > 0) {
-          isKnockoutOnBoard = (matchIdxInRound % configuredBoards) + 1 === boardNumber;
-        } else {
-          isKnockoutOnBoard = matchIdxInRound === boardNumber - 1;
+      const result = await withBoardOperationLocks(tournamentId, [boardNumber], async () => {
+        const [match, allMatches, groups, tournament] = await Promise.all([
+          storage.getMatch(matchId),
+          storage.getMatchesByTournamentId(tournamentId),
+          storage.getGroupsByTournamentId(tournamentId),
+          storage.getTournament(tournamentId),
+        ]);
+        if (!match) return { error: { status: 404, message: "Match not found" } };
+        if (match.tournamentId !== tournamentId) {
+          return { error: { status: 403, message: "Match does not belong to this tournament" } };
         }
-      } else {
-        isKnockoutOnBoard = match.stage === 'KNOCKOUT' && (match as any).boardNumber === boardNumber;
-      }
-
-      if (!isGroupMatch && !isGuestGroupMatch && !isKnockoutOnBoard) {
-        return res.status(403).json({ message: "Match is not assigned to this board" });
-      }
-
-      const schedulingSettings = startTournament?.settings as TournamentSettings | undefined;
-      if (match.stage === 'KNOCKOUT' &&
-          sortedGroups.length === 2 &&
-          schedulingSettings?.enableThirdPlaceBracket &&
-          schedulingSettings.groupScheduleMode !== 'board_rotation' &&
-          allMatches.some(m => m.stage === 'KNOCKOUT' &&
-            m.boardNumber === boardNumber && m.order < match.order && m.status !== 'COMPLETED')) {
-        return res.status(400).json({ message: "Complete the earlier knockout match on this board first" });
-      }
-
-      // Build list of all matches on this board to check for concurrent in-progress matches
-      let boardKOMatches: typeof allMatches;
-      if (isKnockoutOnly) {
-        const sortedKO2 = allMatches
-          .filter(m => m.stage === 'KNOCKOUT')
-          .sort((a: any, b: any) => a.order - b.order);
-        const roundGroups2 = new Map<string, typeof allMatches>();
-        for (const m of sortedKO2) {
-          if (!roundGroups2.has(m.roundKey)) roundGroups2.set(m.roundKey, []);
-          roundGroups2.get(m.roundKey)!.push(m);
+        if (match.status !== 'PENDING') {
+          return { error: { status: 400, message: "Match is not in PENDING status" } };
         }
-        boardKOMatches = [];
-        for (const roundMatches of roundGroups2.values()) {
-          for (let i = 0; i < roundMatches.length; i++) {
-            const numB = configuredBoards && configuredBoards > 0 ? configuredBoards : roundMatches.length;
-            if ((i % numB) + 1 === boardNumber) {
-              boardKOMatches.push(roundMatches[i]);
-            }
-          }
+        if (!match.playerAId || !match.playerBId) {
+          return { error: { status: 400, message: "Both players must be determined before starting the match" } };
         }
-      } else {
-        boardKOMatches = allMatches.filter(
-          m => m.stage === 'KNOCKOUT' && (m as any).boardNumber === boardNumber
+
+        const settings = (tournament?.settings || {}) as TournamentSettings;
+        const effectiveBoard = getEffectiveMatchBoardNumber(match, allMatches, groups, settings);
+        if (effectiveBoard !== boardNumber) {
+          return { error: { status: 403, message: "Match is not assigned to this board" } };
+        }
+
+        if (match.stage === 'KNOCKOUT' && allMatches.some(item =>
+          item.stage === 'KNOCKOUT' &&
+          item.order < match.order &&
+          item.status !== 'COMPLETED' &&
+          getEffectiveMatchBoardNumber(item, allMatches, groups, settings) === boardNumber,
+        )) {
+          return {
+            error: {
+              status: 400,
+              message: "Complete the earlier knockout match on this board first",
+            },
+          };
+        }
+
+        const activeMatch = allMatches.find(item =>
+          item.id !== matchId &&
+          item.status === 'IN_PROGRESS' &&
+          getEffectiveMatchBoardNumber(item, allMatches, groups, settings) === boardNumber,
         );
-      }
+        if (activeMatch) {
+          return {
+            error: {
+              status: 409,
+              message: "Another match is already in progress on this board",
+            },
+          };
+        }
 
-      const guestOnBoard = allMatches.filter(
-        m => m.stage === 'GROUP' && m.groupId !== (boardGroup?.id ?? 0) && m.boardNumber === boardNumber
-      );
-      const naturalGroupMatches = boardGroup
-        ? allMatches.filter(m => m.groupId === boardGroup.id && (m.boardNumber === null || m.boardNumber === boardNumber))
-        : [];
-      const boardMatches = [
-        ...naturalGroupMatches,
-        ...guestOnBoard,
-        ...boardKOMatches,
-      ];
-      const existingInProgress = boardMatches.find(m => m.status === 'IN_PROGRESS' && m.id !== matchId);
-      if (existingInProgress) {
-        return res.status(400).json({ message: "Another match is already in progress on this board" });
-      }
-
-      const updatedMatch = await storage.updateMatch(matchId, {
-        status: "IN_PROGRESS",
-        scoreA: 0,
-        scoreB: 0,
+        const updated = await storage.updateMatch(matchId, {
+          status: "IN_PROGRESS",
+          scoreA: 0,
+          scoreB: 0,
+        });
+        return { updated, tournament };
       });
 
-      const tournament = await storage.getTournament(tournamentId);
+      if (result.error) {
+        return res.status(result.error.status).json({ message: result.error.message });
+      }
+      const updatedMatch = result.updated;
+      const tournament = result.tournament;
       emitMatchUpdate(tournamentId, tournament?.shareToken || null, updatedMatch);
       emitBoardMatchUpdate(tournamentId, boardNumber, updatedMatch);
 

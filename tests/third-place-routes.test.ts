@@ -263,6 +263,168 @@ test("two scorer boards keep SF1 -> main final and SF2 -> consolation final acro
   assert.equal((await boardData(2)).matches.filter(m => m.status !== "COMPLETED").length, 0);
 });
 
+test("a saved two-group consolation assignment stays unchanged until an admin corrects it", async () => {
+  const { rows, request, events } = await harness();
+  await request("post", api.tournaments.create.path, {
+    name: "Legacy board assignment fixture", type: "MULTI_STAGE", randomize: false,
+    playerNames: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+    settings: {
+      groupCount: 2, seeded: true, groupScheduleMode: "standard",
+      enableThirdPlaceBracket: true,
+    },
+  });
+  for (const match of rows.matches.filter(item => item.stage === "GROUP")) {
+    const aWins = match.playerAId < match.playerBId;
+    await request("put", api.matches.update.path, {
+      scoreA: aWins ? 2 : 0,
+      scoreB: aWins ? 0 : 2,
+    }, { id: `${match.id}` });
+  }
+
+  const mainFinal = rows.matches.find(match => match.roundKey === "F");
+  const consolationFinal = rows.matches.find(match => match.roundKey === "TP_F");
+  assert.equal(mainFinal.boardNumber, 1);
+  consolationFinal.boardNumber = 1; // Same saved assignment as tournament 456.
+  const savedMatches = structuredClone(rows.matches);
+  const boardData = (boardNumber: number) => request(
+    "get", "/api/scorer/board-data", {}, {}, { tournamentId: 1, boardNumber },
+  );
+
+  assert.ok((await boardData(1)).matches.some(match => match.id === consolationFinal.id));
+  assert.ok(!(await boardData(2)).matches.some(match => match.id === consolationFinal.id));
+  assert.deepEqual(rows.matches, savedMatches, "loading a legacy assignment does not rewrite it");
+
+  const patched = await request(
+    "patch",
+    "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber: 2 },
+    { id: "1", matchId: `${consolationFinal.id}` },
+  );
+  assert.equal(patched.boardNumber, 2);
+  assert.equal(mainFinal.boardNumber, 1, "manual correction leaves the Main Final unchanged");
+  assert.ok(!(await boardData(1)).matches.some(match => match.id === consolationFinal.id));
+  assert.ok((await boardData(2)).matches.some(match => match.id === consolationFinal.id));
+  assert.ok(events.some(event => event.type === "board" && event.args[1] === 1));
+  assert.ok(events.some(event => event.type === "board" && event.args[1] === 2));
+  assert.deepEqual(rows.matches.filter(match => match.id !== consolationFinal.id),
+    savedMatches.filter(match => match.id !== consolationFinal.id));
+
+  await request(
+    "patch",
+    "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber: null },
+    { id: "1", matchId: `${consolationFinal.id}` },
+  );
+  assert.equal(consolationFinal.boardNumber, 2, "Default restores the scheduled consolation board");
+  assert.ok((await boardData(2)).matches.some(match => match.id === consolationFinal.id));
+
+  const semifinal2 = rows.matches.find(match => match.roundKey === "SF" && match.boardNumber === 2);
+  const board2 = { tournamentId: 1, boardNumber: 2 };
+  await request("post", "/api/scorer/matches/:matchId/start", {}, {
+    matchId: `${semifinal2.id}`,
+  }, board2);
+  await request("put", "/api/scorer/matches/:matchId", {
+    scoreA: 2, scoreB: 0,
+  }, { matchId: `${semifinal2.id}` }, board2);
+  assert.equal(consolationFinal.boardNumber, 2,
+    "automatic semifinal progression preserves the manual consolation board");
+  assert.equal(mainFinal.boardNumber, 1,
+    "automatic semifinal progression leaves the Main Final assigned to Board 1");
+  assert.ok((await boardData(2)).matches.some(match =>
+    match.id === consolationFinal.id && match.status === "PENDING",
+  ));
+});
+
+test("group-stage board overrides still restore the natural board", async () => {
+  const { rows, request } = await harness();
+  await request("post", api.tournaments.create.path, {
+    name: "Group override compatibility", type: "MULTI_STAGE", randomize: false,
+    playerNames: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+    settings: { groupCount: 2, groupScheduleMode: "standard" },
+  });
+  const groupMatch = rows.matches.find(match => match.stage === "GROUP");
+  const boardData = (boardNumber: number) => request(
+    "get", "/api/scorer/board-data", {}, {}, { tournamentId: 1, boardNumber },
+  );
+  const assign = (boardNumber: number | null) => request(
+    "patch",
+    "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber },
+    { id: "1", matchId: `${groupMatch.id}` },
+  );
+
+  await assign(2);
+  assert.equal(groupMatch.boardNumber, 2);
+  assert.ok((await boardData(2)).matches.some(match => match.id === groupMatch.id));
+  assert.ok(!(await boardData(1)).matches.some(match => match.id === groupMatch.id));
+
+  await assign(null);
+  assert.equal(groupMatch.boardNumber, null);
+  assert.ok((await boardData(1)).matches.some(match => match.id === groupMatch.id));
+  assert.ok(!(await boardData(2)).matches.some(match => match.id === groupMatch.id));
+});
+
+test("board reassignment cannot move a live match or send another match to its occupied board", async () => {
+  const { rows, request } = await harness();
+  await request("post", api.tournaments.create.path, {
+    name: "Occupied board fixture", type: "MULTI_STAGE", randomize: false,
+    playerNames: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+    settings: {
+      groupCount: 2, seeded: true, groupScheduleMode: "standard",
+      enableThirdPlaceBracket: true, groupBestOf: 3,
+    },
+  });
+  for (const match of rows.matches.filter(item => item.stage === "GROUP")) {
+    await request("put", api.matches.update.path, {
+      scoreA: 2, scoreB: 0,
+    }, { id: `${match.id}` });
+  }
+
+  const semis = rows.matches.filter(match => match.roundKey === "SF");
+  const boardSession = { tournamentId: 1, boardNumber: 1 };
+  await request(
+    "patch", "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber: 1 }, { id: "1", matchId: `${semis[1].id}` },
+  );
+
+  const concurrentStarts = await Promise.all(semis.map(match =>
+    request("post", "/api/scorer/matches/:matchId/start", {}, {
+      matchId: `${match.id}`,
+    }, boardSession, true),
+  ));
+  const liveMatch = semis.find(match => match.status === "IN_PROGRESS");
+  const stillPending = semis.find(match => match.status === "PENDING");
+  assert.ok(liveMatch && stillPending, "only one simultaneous start may claim the board");
+  assert.equal(semis.filter(match => match.status === "IN_PROGRESS").length, 1);
+  assert.ok(concurrentStarts.some(result =>
+    result.message && /already in progress|earlier knockout match/.test(result.message),
+  ));
+
+  const movingLiveMatch = await request(
+    "patch", "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber: 2 }, { id: "1", matchId: `${liveMatch.id}` }, undefined, true,
+  );
+  assert.match(movingLiveMatch.message, /PENDING/);
+  assert.equal(liveMatch.boardNumber, 1);
+  assert.equal(liveMatch.status, "IN_PROGRESS");
+
+  const assigningToBusyBoard = await request(
+    "patch", "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber: 1 }, { id: "1", matchId: `${stillPending.id}` }, undefined, true,
+  );
+  assert.match(assigningToBusyBoard.message, /already has a match in progress/);
+  assert.equal(stillPending.boardNumber, 1, "the pending match remains queued but cannot start");
+
+  await request("put", "/api/scorer/matches/:matchId", {
+    scoreA: 2, scoreB: 0,
+  }, { matchId: `${liveMatch.id}` }, boardSession);
+  const reassigned = await request(
+    "patch", "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber: 2 }, { id: "1", matchId: `${stillPending.id}` },
+  );
+  assert.equal(reassigned.boardNumber, 2, "the pending match can be rerouted once its target is free");
+});
+
 for (let groupCount = 2; groupCount <= 8; groupCount++) {
   for (const rotation of [false, true]) {
     for (const resultMode of ["admin", "scorer"] as const) {
@@ -317,6 +479,41 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
             event.args[2]?.roundKey === "SF" && event.args[2]?.boardNumber === 1),
           "semifinal assignments are broadcast immediately to connected scorer clients");
         }
+
+        const boardCount = rotation && groupCount === Math.max(1, Math.floor(groupCount / 2)) * 2
+          ? Math.max(1, Math.floor(groupCount / 2))
+          : groupCount;
+        const moveToOtherBoard = (board: number) => board === boardCount ? 1 : board + 1;
+        const manualMain = main.find(m => m.status === "PENDING" && m.playerAId && m.playerBId);
+        const manualTp = tp.find(m => m.status === "PENDING" && m.playerAId && m.playerBId);
+        assert.ok(manualMain && manualTp, "both brackets have eligible matches after qualification");
+        const defaultMainBoard = manualMain.boardNumber;
+        const defaultTpBoard = manualTp.boardNumber;
+        const manualMainBoard = moveToOtherBoard(defaultMainBoard || 1);
+        const manualTpBoard = moveToOtherBoard(defaultTpBoard || 1);
+        const assignBoard = (match: any, board: number | null) => request(
+          "patch",
+          "/api/tournaments/:id/matches/:matchId/board",
+          { boardNumber: board },
+          { id: `${rows.tournaments[0].id}`, matchId: `${match.id}` },
+        );
+
+        await assignBoard(manualMain, manualMainBoard);
+        await assignBoard(manualTp, manualTpBoard);
+        assert.equal(manualMain.boardNumber, manualMainBoard);
+        assert.equal(manualTp.boardNumber, manualTpBoard);
+        const reassignedBoard = await request(
+          "get", "/api/scorer/board-data", {}, {},
+          { tournamentId: rows.tournaments[0].id, boardNumber: manualTpBoard },
+        );
+        assert.ok(reassignedBoard.matches.some(m => m.id === manualTp.id),
+          "scorer board data reflects a manual consolation assignment immediately");
+
+        await assignBoard(manualMain, null);
+        await assignBoard(manualTp, null);
+        assert.equal(manualMain.boardNumber, defaultMainBoard, "Default restores the main bracket schedule");
+        assert.equal(manualTp.boardNumber, defaultTpBoard, "Default restores the consolation schedule");
+
         for (const match of tp) {
           assert.ok(match.boardNumber >= 1 && match.boardNumber <= groupCount);
           if (!rotation) {
