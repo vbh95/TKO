@@ -25,9 +25,11 @@ const bundle = await build({
           ? "export const storage = TEST_STORAGE;"
           : args.path === "./db"
             ? 'throw new Error("Database access is forbidden in bracket route tests"); export const db = null; export const pool = null;'
-            : `export const liveScoringCache = new Map();
-               ${["emitMatchUpdate", "emitTournamentUpdate", "emitBoardMatchUpdate",
-                 "emitLegScoring", "clearLiveScoringCache", "clearLiveScoringForTournament"]
+          : `export const liveScoringCache = new Map();
+               export const emitMatchUpdate = (...args) => TEST_EVENTS.push({ type: "match", args });
+               export const emitBoardMatchUpdate = (...args) => TEST_EVENTS.push({ type: "board", args });
+               ${["emitTournamentUpdate", "emitLegScoring",
+                 "clearLiveScoringCache", "clearLiveScoringForTournament"]
                  .map(name => `export const ${name} = () => {};`).join("\n")}`,
         loader: "js",
       }));
@@ -77,8 +79,9 @@ async function harness() {
     },
   });
   const module = { exports: {} as any };
-  new Function("require", "module", "exports", "TEST_STORAGE", bundle.outputFiles[0].text)(
-    createRequire(import.meta.url), module, module.exports, storage,
+  const events: Array<{ type: string; args: any[] }> = [];
+  new Function("require", "module", "exports", "TEST_STORAGE", "TEST_EVENTS", bundle.outputFiles[0].text)(
+    createRequire(import.meta.url), module, module.exports, storage, events,
   );
   const handlers = new Map<string, Function>();
   const app = Object.fromEntries(["get", "post", "put", "patch", "delete", "use"].map(method => [
@@ -101,7 +104,7 @@ async function harness() {
     assert.ok(allowError || res.code < 400, `${path}: ${res.code} ${JSON.stringify(res.data)}`);
     return res.data;
   };
-  return { rows, request };
+  return { rows, request, events };
 }
 
 test("invalid consolation setup is rejected before creating records", async () => {
@@ -179,7 +182,7 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
   for (const rotation of [false, true]) {
     for (const resultMode of ["admin", "scorer"] as const) {
       test(`real routes: ${groupCount} groups, rotation ${rotation}, ${resultMode} through both finals`, async () => {
-        const { rows, request } = await harness();
+        const { rows, request, events } = await harness();
         await request("post", api.tournaments.create.path, {
           name: "Isolated bracket test", type: "MULTI_STAGE", randomize: false,
           playerNames: Array.from({ length: groupCount * 3 }, (_, i) => `Player ${i + 1}`),
@@ -212,11 +215,28 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
           Array.from({ length: groupCount }, (_, i) => (i + 1) * 3));
         assert.equal(tp.filter(m => m.status === "COMPLETED").length,
           2 ** Math.ceil(Math.log2(groupCount)) - groupCount);
+        if (groupCount === 2 && !rotation) {
+          const board1 = await request("get", "/api/scorer/board-data", {}, {}, {
+            tournamentId: rows.tournaments[0].id, boardNumber: 1,
+          });
+          const board2 = await request("get", "/api/scorer/board-data", {}, {}, {
+            tournamentId: rows.tournaments[0].id, boardNumber: 2,
+          });
+          assert.ok(board1.matches.some(m => m.roundKey === "SF" && m.status === "PENDING" && m.playerAId && m.playerBId),
+            "Board 1 receives semifinal 1 after the group stage");
+          assert.ok(board2.matches.some(m => m.roundKey === "SF" && m.status === "PENDING" && m.playerAId && m.playerBId),
+            "Board 2 receives semifinal 2 after the group stage");
+          assert.ok(board2.matches.some(m => m.roundKey === "TP_F" && m.boardNumber === 2),
+            "the consolation final is reserved for Board 2");
+          assert.ok(events.some(event => event.type === "match" &&
+            event.args[2]?.roundKey === "SF" && event.args[2]?.boardNumber === 1),
+          "semifinal assignments are broadcast immediately to connected scorer clients");
+        }
         for (const match of tp) {
           assert.ok(match.boardNumber >= 1 && match.boardNumber <= groupCount);
           if (!rotation) {
-            const sameRound = tp.filter(m => m.roundKey === match.roundKey);
-            assert.equal(match.boardNumber, sameRound.indexOf(match) + 1);
+            assert.equal(match.boardNumber, groupCount,
+              "standard schedules reserve consolation matches for the final group board");
           }
         }
         if (groupCount === 8 && rotation) {
@@ -228,6 +248,15 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
           if (match.status === "COMPLETED") continue;
           assert.ok(match.playerAId && match.playerBId, `main ${match.roundKey} is playable`);
           await result(match);
+          if (groupCount === 2 && !rotation && match.roundKey === "SF" && match.order === 12) {
+            const board1 = await request("get", "/api/scorer/board-data", {}, {}, {
+              tournamentId: rows.tournaments[0].id, boardNumber: 1,
+            });
+            const waitingFinal = board1.matches.find(m => m.roundKey === "F");
+            assert.equal(waitingFinal.status, "PENDING");
+            assert.ok(Boolean(waitingFinal.playerAId) !== Boolean(waitingFinal.playerBId),
+              "Board 1 can see the final waiting for the other semifinal winner");
+          }
         }
         assert.notEqual(rows.tournaments[0].status, "COMPLETED", "waits for consolation final");
         const mainResults = main.map(m => ({

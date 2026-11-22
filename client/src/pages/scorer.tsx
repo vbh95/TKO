@@ -695,14 +695,21 @@ export default function ScorerPage() {
   }, [data, view, activeMatchId]);
 
   useEffect(() => {
-    const cleanup1 = on("connect", () => setIsConnected(true));
+    const cleanup1 = on("connect", () => {
+      setIsConnected(true);
+      if (data?.accessToken) {
+        joinScorer(data.accessToken);
+        joinBoard(tournamentId, boardNumber);
+      }
+      refetch();
+    });
     const cleanup2 = on("disconnect", () => setIsConnected(false));
     const cleanup3 = on("match:updated", () => {
       refetch();
     });
     setIsConnected(socket.connected);
     return () => { cleanup1(); cleanup2(); cleanup3(); };
-  }, [on, socket, refetch]);
+  }, [on, socket, refetch, data?.accessToken, tournamentId, boardNumber, joinScorer, joinBoard]);
 
   const startMatchMutation = useMutation({
     mutationFn: async (matchId: number) => {
@@ -2804,7 +2811,7 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {!inProgressMatch && !nextUpMatch && allPendingMatches.length > 0 && (
+        {!inProgressMatch && !nextUpMatch && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
           <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-for-assignment">
             <CardContent className="py-12 text-center">
               <Loader2 className="w-12 h-12 text-primary mx-auto mb-4 animate-spin" />
@@ -2814,7 +2821,7 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {allPendingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
+        {allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
           <Card className="border-2 border-dashed" data-testid="card-all-done">
             <CardContent className="py-12 text-center">
               <Trophy className="w-12 h-12 text-yellow-500 mx-auto mb-4" />
