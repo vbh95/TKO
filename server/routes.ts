@@ -23,7 +23,7 @@ import {
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
 import {
-  getDefaultKnockoutBoardNumber,
+  getDefaultMatchBoardNumber,
   getEffectiveMatchBoardNumber,
   getTournamentBoardCount,
 } from "./board-assignment";
@@ -1802,8 +1802,12 @@ export async function registerRoutes(
       (tournament as any).leagueId ?? null,
       matches,
     );
+    const matchesWithBoards = matches.map(match => ({
+      ...match,
+      effectiveBoardNumber: getEffectiveMatchBoardNumber(match, matches, groups, tournament.settings as TournamentSettings | undefined),
+    }));
 
-    res.json({ tournament, players, groups, matches, groupMemberships, ownerName: ownerUser?.name || '', isOwner, isCollaborator, isSuperUserViewing, playerWinningLegDarts, tournamentsAttended });
+    res.json({ tournament, players, groups, matches: matchesWithBoards, groupMemberships, ownerName: ownerUser?.name || '', isOwner, isCollaborator, isSuperUserViewing, playerWinningLegDarts, tournamentsAttended });
   });
 
   app.post(api.tournaments.create.path, isAuthenticated, async (req, res) => {
@@ -2068,7 +2072,7 @@ export async function registerRoutes(
         storage.getMatchesByTournamentId(tournamentId),
       ]);
       const settings = (tournament.settings || {}) as TournamentSettings;
-      const maxBoard = getTournamentBoardCount(groups, settings);
+      const maxBoard = getTournamentBoardCount(groups, settings, allMatches);
       if (!isClearRequest && (boardNumber < 1 || boardNumber > maxBoard)) {
         return res.status(400).json({ message: `Board number must be between 1 and ${maxBoard}, or null/0 to restore the default` });
       }
@@ -2076,8 +2080,8 @@ export async function registerRoutes(
       const oldBoardNumber = getEffectiveMatchBoardNumber(match, allMatches, groups, settings);
       const requestedBoardNumber = isClearRequest ? null : boardNumber as number;
       const targetBoardNumber = requestedBoardNumber ?? (
-        match.stage === 'KNOCKOUT'
-          ? getDefaultKnockoutBoardNumber(match, allMatches, groups.length, settings)
+        match.stage !== 'GROUP'
+          ? getDefaultMatchBoardNumber(match, allMatches, groups.length, settings)
           : getEffectiveMatchBoardNumber({ ...match, boardNumber: null }, allMatches, groups, settings)
       );
       if (!targetBoardNumber || targetBoardNumber > maxBoard) {
@@ -2115,8 +2119,8 @@ export async function registerRoutes(
               return { retryWithBoard: currentBoard || targetBoardNumber };
             }
             const targetBoard = requestedBoardNumber ?? (
-              currentMatch.stage === 'KNOCKOUT'
-                ? getDefaultKnockoutBoardNumber(currentMatch, currentMatches, groups.length, settings)
+              currentMatch.stage !== 'GROUP'
+                ? getDefaultMatchBoardNumber(currentMatch, currentMatches, groups.length, settings)
                 : getEffectiveMatchBoardNumber(
                     { ...currentMatch, boardNumber: null },
                     currentMatches,
@@ -2128,7 +2132,7 @@ export async function registerRoutes(
               return { error: { status: 400, message: "This match has no valid default board assignment" } };
             }
 
-            if (currentMatch.stage === 'KNOCKOUT' && requestedBoardNumber !== null) {
+            if (currentMatch.stage !== 'GROUP' && requestedBoardNumber !== null) {
               const groupMatches = currentMatches.filter(item => item.groupId !== null);
               if (!groupMatches.every(item => item.status === 'COMPLETED')) {
                 return {
@@ -2155,7 +2159,7 @@ export async function registerRoutes(
             }
 
             const updated = await storage.updateMatch(matchId, {
-              boardNumber: currentMatch.stage === 'KNOCKOUT'
+              boardNumber: currentMatch.stage !== 'GROUP'
                 ? targetBoard
                 : requestedBoardNumber,
             });
@@ -2172,16 +2176,19 @@ export async function registerRoutes(
       if ("error" in assignment) {
         return res.status(assignment.error.status).json({ message: assignment.error.message });
       }
-      const updatedMatch = assignment.updated;
+      const updatedMatch = {
+        ...assignment.updated,
+        effectiveBoardNumber: assignment.targetBoard,
+      };
 
       const shareToken = tournament.shareToken || null;
       emitMatchUpdate(tournamentId, shareToken, updatedMatch);
       const affectedBoards = new Set(
         [assignment.oldBoard, assignment.targetBoard].filter((value): value is number => Boolean(value)),
       );
-      for (const affectedBoard of affectedBoards) {
+      affectedBoards.forEach(affectedBoard => {
         emitBoardMatchUpdate(tournamentId, affectedBoard, { type: 'board_reassign' });
-      }
+      });
 
       res.json(updatedMatch);
     } catch (err) {
@@ -2627,7 +2634,11 @@ export async function registerRoutes(
       let guestGroupMatches: typeof allMatches;
 
       if (isBoardRotation) {
-        groupMatches = allMatches.filter(m => m.stage === 'GROUP' && m.boardNumber === boardNumber);
+        groupMatches = allMatches.filter(
+          match =>
+            match.stage === 'GROUP' &&
+            getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
+        );
         guestGroupMatches = [];
       } else {
         groupMatches = group.id !== 0
@@ -2638,61 +2649,12 @@ export async function registerRoutes(
           : [];
       }
 
-      let knockoutBoardMatches: typeof allMatches;
-      let totalBoards: number;
-
-      if (isKnockoutOnly) {
-        const settings = (tournament.settings as any) || {};
-        const configuredBoards: number | undefined = settings.numBoards;
-
-        const sortedKO = allMatches
-          .filter(m => m.stage === 'KNOCKOUT')
-          .sort((a: any, b: any) => a.order - b.order);
-
-        // Group matches by round (Map preserves insertion order: QF → SF → F)
-        const roundGroups = new Map<string, typeof allMatches>();
-        for (const m of sortedKO) {
-          if (!roundGroups.has(m.roundKey)) roundGroups.set(m.roundKey, []);
-          roundGroups.get(m.roundKey)!.push(m);
-        }
-
-        if (configuredBoards && configuredBoards > 0) {
-          // Per-round modular assignment:
-          //   Within each round, board N owns positions (N-1), (N-1+numBoards), (N-1+2*numBoards), …
-          // Examples with 4 QF, 2 SF, 1 F:
-          //   numBoards=4 → Board1: QF1,SF1,F  Board2: QF2,SF2  Board3: QF3  Board4: QF4
-          //   numBoards=2 → Board1: QF1,QF3,SF1,F  Board2: QF2,QF4,SF2
-          //   numBoards=1 → Board1: all matches
-          knockoutBoardMatches = [];
-          for (const roundMatches of roundGroups.values()) {
-            for (let i = 0; i < roundMatches.length; i++) {
-              if ((i % configuredBoards) + 1 === boardNumber) {
-                knockoutBoardMatches.push(roundMatches[i]);
-              }
-            }
-          }
-          totalBoards = configuredBoards;
-        } else {
-          // Default: Board N = the Nth match (0-indexed) within each round.
-          knockoutBoardMatches = [];
-          for (const roundMatches of roundGroups.values()) {
-            const match = roundMatches[boardNumber - 1];
-            if (match) knockoutBoardMatches.push(match);
-          }
-
-          const currentRoundMatches = Array.from(roundGroups.values()).find(
-            rms => rms.some(m => m.status !== 'COMPLETED')
-          ) || Array.from(roundGroups.values())[0] || [];
-          totalBoards = currentRoundMatches.length || boardNumber;
-        }
-      } else {
-        knockoutBoardMatches = allMatches.filter(
-          m => m.stage === 'KNOCKOUT' && (m as any).boardNumber === boardNumber
-        );
-        totalBoards = isBoardRotation
-          ? (boardSettings.numberOfBoards || Math.floor(sortedGroups.length / 2))
-          : sortedGroups.length;
-      }
+      const knockoutBoardMatches = allMatches.filter(
+        match =>
+          match.stage !== 'GROUP' &&
+          getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
+      );
+      const totalBoards = getTournamentBoardCount(sortedGroups, boardSettings, allMatches);
 
       const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches];
 
@@ -2758,8 +2720,8 @@ export async function registerRoutes(
           return { error: { status: 403, message: "Match is not assigned to this board" } };
         }
 
-        if (match.stage === 'KNOCKOUT' && allMatches.some(item =>
-          item.stage === 'KNOCKOUT' &&
+        if (match.stage !== 'GROUP' && allMatches.some(item =>
+          item.stage !== 'GROUP' &&
           item.order < match.order &&
           item.status !== 'COMPLETED' &&
           getEffectiveMatchBoardNumber(item, allMatches, groups, settings) === boardNumber,
@@ -2832,27 +2794,18 @@ export async function registerRoutes(
       const sortedGroups = boardGroups.sort((a, b) => a.name.localeCompare(b.name));
       const boardGroup = sortedGroups.length > 0 ? sortedGroups[boardNumber - 1] : null;
 
-      const isKnockoutOnly = sortedGroups.length === 0;
       const isReassignedAway = match.stage === 'GROUP' && match.boardNumber !== null && match.boardNumber !== boardNumber;
       const isGroupMatch = boardGroup ? (match.groupId === boardGroup.id && !isReassignedAway) : false;
-      const isGuestGroupMatch = match.stage === 'GROUP' && !isGroupMatch && match.boardNumber === boardNumber;
-      const configuredBoards: number | undefined = (startTournament?.settings as any)?.numBoards;
-
-      let isKnockoutOnBoard: boolean;
-      if (isKnockoutOnly && match.stage === 'KNOCKOUT') {
-        const sortedKO = allMatches
-          .filter(m => m.stage === 'KNOCKOUT')
-          .sort((a: any, b: any) => a.order - b.order);
-        const matchesInRound = sortedKO.filter(m => m.roundKey === match.roundKey);
-        const matchIdxInRound = matchesInRound.findIndex(m => m.id === matchId);
-        if (configuredBoards && configuredBoards > 0) {
-          isKnockoutOnBoard = (matchIdxInRound % configuredBoards) + 1 === boardNumber;
-        } else {
-          isKnockoutOnBoard = matchIdxInRound === boardNumber - 1;
-        }
-      } else {
-        isKnockoutOnBoard = match.stage === 'KNOCKOUT' && (match as any).boardNumber === boardNumber;
-      }
+      const isGuestGroupMatch = match.stage === 'GROUP' &&
+        !isGroupMatch &&
+        getEffectiveMatchBoardNumber(
+          match,
+          allMatches,
+          boardGroups,
+          startTournament?.settings as TournamentSettings | undefined,
+        ) === boardNumber;
+      const isKnockoutOnBoard = match.stage !== 'GROUP' &&
+        getEffectiveMatchBoardNumber(match, allMatches, boardGroups, startTournament?.settings as TournamentSettings | undefined) === boardNumber;
 
       if (!isGroupMatch && !isGuestGroupMatch && !isKnockoutOnBoard) {
         return res.status(403).json({ message: "Match is not assigned to this board" });
@@ -3154,27 +3107,53 @@ export async function registerRoutes(
       storage.getGroupMembershipsByTournamentId(tournament.id),
     ]);
 
-    // Sort groups alphabetically (Group A = board 1, Group B = board 2, etc.)
     const sortedGroups = groupsList.sort((a, b) => a.name.localeCompare(b.name));
-    const group = sortedGroups[boardNum - 1];
-    if (!group) return res.status(404).json({ message: `Board ${boardNum} not found. This tournament has ${sortedGroups.length} group(s).` });
-
-    const groupMatches = allMatches.filter(m => m.groupId === group.id);
-    const knockoutBoardMatches = allMatches.filter(m => m.stage === 'KNOCKOUT' && (m as any).boardNumber === boardNum);
+    const settings = (tournament.settings || {}) as TournamentSettings;
+    const totalBoards = getTournamentBoardCount(sortedGroups, settings, allMatches);
+    if (boardNum > totalBoards) {
+      return res.status(404).json({ message: `Board ${boardNum} not found. This tournament has ${totalBoards} board(s).` });
+    }
+    const boardGroups = sortedGroups.filter(group =>
+      getEffectiveMatchBoardNumber(
+        { id: -1, stage: 'GROUP', roundKey: '', order: -1, groupId: group.id, boardNumber: null },
+        allMatches,
+        sortedGroups,
+        settings,
+      ) === boardNum,
+    );
+    const group = boardGroups[0] || { id: 0, name: `Board ${boardNum}` };
+    const groupMatches = allMatches.filter(
+      match =>
+        match.stage === 'GROUP' &&
+        getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, settings) === boardNum,
+    );
+    const knockoutBoardMatches = allMatches.filter(
+      match =>
+        match.stage !== 'GROUP' &&
+        getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, settings) === boardNum,
+    );
     const boardMatches = [...groupMatches, ...knockoutBoardMatches];
 
+    const boardGroupIds = new Set(boardGroups.map(boardGroup => boardGroup.id));
     const groupMembershipPlayerIds = allMemberships
-      .filter(m => m.groupId === group.id)
+      .filter(m => boardGroupIds.has(m.groupId))
       .map(m => m.playerId);
     const knockoutPlayerIds = knockoutBoardMatches.flatMap(m => [m.playerAId, m.playerBId].filter(Boolean)) as number[];
-    const allRelevantPlayerIds = new Set([...groupMembershipPlayerIds, ...knockoutPlayerIds]);
+    const groupMatchPlayerIds = groupMatches.flatMap(match =>
+      [match.playerAId, match.playerBId].filter(Boolean),
+    ) as number[];
+    const allRelevantPlayerIds = new Set([
+      ...groupMembershipPlayerIds,
+      ...groupMatchPlayerIds,
+      ...knockoutPlayerIds,
+    ]);
     const boardPlayers = playersList.filter(p => allRelevantPlayerIds.has(p.id));
 
     res.json({
       tournament,
       group,
       boardNumber: boardNum,
-      totalBoards: sortedGroups.length,
+      totalBoards,
       players: boardPlayers,
       matches: boardMatches,
     });

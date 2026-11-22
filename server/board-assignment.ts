@@ -30,6 +30,7 @@ function hasValidBoardRotation(groupCount: number, settings: BoardSettings): boo
 export function getTournamentBoardCount(
   groups: ScheduledGroup[],
   rawSettings: TournamentSettings | undefined,
+  matches: ScheduledMatch[] = [],
 ): number {
   const settings = (rawSettings || {}) as BoardSettings;
   if (groups.length > 0) {
@@ -38,10 +39,25 @@ export function getTournamentBoardCount(
     }
     return groups.length;
   }
-  return Math.max(1, settings.numBoards || 1);
+
+  if (Number.isInteger(settings.numBoards) && (settings.numBoards || 0) > 0) {
+    return settings.numBoards || 1;
+  }
+
+  const matchesPerRound = new Map<string, number>();
+  for (const match of matches) {
+    if (match.stage === "GROUP") continue;
+    const key = `${match.stage}:${match.roundKey}`;
+    matchesPerRound.set(key, (matchesPerRound.get(key) || 0) + 1);
+  }
+  let inferredBoardCount = 1;
+  matchesPerRound.forEach(roundMatchCount => {
+    inferredBoardCount = Math.max(inferredBoardCount, roundMatchCount);
+  });
+  return inferredBoardCount;
 }
 
-export function getDefaultKnockoutBoardNumber(
+export function getDefaultMatchBoardNumber(
   match: ScheduledMatch,
   matches: ScheduledMatch[],
   groupCount: number,
@@ -49,21 +65,22 @@ export function getDefaultKnockoutBoardNumber(
 ): number {
   const settings = (rawSettings || {}) as BoardSettings;
   const roundMatches = matches
-    .filter(item => item.stage === "KNOCKOUT" && item.roundKey === match.roundKey)
+    .filter(item => item.stage === match.stage && item.roundKey === match.roundKey)
     .sort((a, b) => a.order - b.order);
   const matchIndex = roundMatches.findIndex(item => item.id === match.id);
   if (matchIndex < 0) return 1;
 
-  if (match.roundKey.startsWith("TP_")) {
+  if (match.stage === "KNOCKOUT" && match.roundKey.startsWith("TP_")) {
     return getThirdPlaceBoardNumber(matchIndex, groupCount, settings);
+  }
+
+  if (match.stage !== "KNOCKOUT") {
+    return (matchIndex % getTournamentBoardCount([], settings, matches)) + 1;
   }
 
   // Knockout-only tournaments have their own per-round board layout.
   if (groupCount === 0) {
-    const configuredBoards = settings.numBoards || 0;
-    return configuredBoards > 0
-      ? (matchIndex % configuredBoards) + 1
-      : matchIndex + 1;
+    return (matchIndex % getTournamentBoardCount([], settings, matches)) + 1;
   }
 
   const mainMatches = matches
@@ -112,8 +129,8 @@ export function getEffectiveMatchBoardNumber(
     return isValidRotation ? Math.floor(groupIndex / 2) + 1 : groupIndex + 1;
   }
 
-  if (match.stage === "KNOCKOUT") {
-    return getDefaultKnockoutBoardNumber(match, matches, groups.length, settings);
+  if (match.stage !== "GROUP") {
+    return getDefaultMatchBoardNumber(match, matches, groups.length, settings);
   }
 
   return null;

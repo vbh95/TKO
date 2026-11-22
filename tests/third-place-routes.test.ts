@@ -68,6 +68,8 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
     updateMatch: async (id: number, value: any) => patch("matches", id, value),
     updateTournament: async (id: number, value: any) => patch("tournaments", id, value),
     getTournament: async (id: number) => copy(rows.tournaments.find(item => item.id === id)),
+    getTournamentByShareToken: async (shareToken: string) =>
+      copy(rows.tournaments.find(item => item.shareToken === shareToken)),
     getMatch: async (id: number) => copy(rows.matches.find(item => item.id === id)),
     getMatchesByTournamentId: async (id: number) => copy(rows.matches.filter(item => item.tournamentId === id)),
     getGroupsByTournamentId: async (id: number) => copy(rows.groups.filter(item => item.tournamentId === id)),
@@ -364,6 +366,94 @@ test("group-stage board overrides still restore the natural board", async () => 
   assert.ok(!(await boardData(2)).matches.some(match => match.id === groupMatch.id));
 });
 
+test("standalone knockout and double-elimination stages honor manual board assignments", async () => {
+  const knockout = await harness();
+  await knockout.request("post", api.tournaments.create.path, {
+    name: "Standalone knockout fixture",
+    type: "KNOCKOUT",
+    randomize: false,
+    playerNames: Array.from({ length: 16 }, (_, i) => `Knockout Player ${i + 1}`),
+    settings: { numBoards: 4, knockoutBestOf: 3 },
+  });
+  const r16 = knockout.rows.matches.filter(match => match.roundKey === "R16");
+  assert.equal(r16.length, 8);
+  const firstR16 = r16[0];
+  const knockoutBoardData = (boardNumber: number) => knockout.request(
+    "get", "/api/scorer/board-data", {}, {}, { tournamentId: 1, boardNumber },
+  );
+  const assignKnockout = (match: any, boardNumber: number) => knockout.request(
+    "patch", "/api/tournaments/:id/matches/:matchId/board",
+    { boardNumber }, { id: "1", matchId: `${match.id}` },
+  );
+
+  await assignKnockout(firstR16, 4);
+  assert.ok(!(await knockoutBoardData(1)).matches.some(match => match.id === firstR16.id));
+  assert.ok((await knockoutBoardData(4)).matches.some(match => match.id === firstR16.id));
+  knockout.rows.tournaments[0].shareToken = "standalone-preview";
+  const publicBoard4 = await knockout.request(
+    "get",
+    "/api/public/t/:shareToken/board/:boardNumber",
+    {},
+    { shareToken: "standalone-preview", boardNumber: "4" },
+  );
+  assert.ok(publicBoard4.matches.some((match: any) => match.id === firstR16.id),
+    "the public board endpoint honors the saved assignment");
+  await knockout.request(
+    "post", "/api/scorer/matches/:matchId/start", {}, { matchId: `${firstR16.id}` },
+    { tournamentId: 1, boardNumber: 4 },
+  );
+  await knockout.request(
+    "post", "/api/scorer/matches/:matchId/restart", {}, { matchId: `${firstR16.id}` },
+    { tournamentId: 1, boardNumber: 4 },
+  );
+  assert.equal(firstR16.status, "PENDING");
+  assert.equal(firstR16.boardNumber, 4, "restart keeps the manual assignment");
+  await knockout.request(
+    "post", "/api/scorer/matches/:matchId/start", {}, { matchId: `${firstR16.id}` },
+    { tournamentId: 1, boardNumber: 4 },
+  );
+  await knockout.request(
+    "put", "/api/scorer/matches/:matchId", { scoreA: 2, scoreB: 0 },
+    { matchId: `${firstR16.id}` }, { tournamentId: 1, boardNumber: 4 },
+  );
+  assert.equal(firstR16.status, "COMPLETED");
+  assert.equal(firstR16.boardNumber, 4, "automatic progression does not replace the manual assignment");
+  const quarterFinal = knockout.rows.matches.find(match => match.roundKey === "QF");
+  assert.ok(quarterFinal.playerAId || quarterFinal.playerBId,
+    "the next round still receives its qualifier after a manually assigned match finishes");
+
+  const doubleElimination = await harness();
+  await doubleElimination.request("post", api.tournaments.create.path, {
+    name: "Double-elimination fixture",
+    type: "DOUBLE_ELIMINATION",
+    randomize: false,
+    playerNames: Array.from({ length: 8 }, (_, i) => `Double Player ${i + 1}`),
+    settings: { knockoutBestOf: 3 },
+  });
+  const availablePlayers = doubleElimination.rows.players;
+  const stages = ["WINNERS_BRACKET", "LOSERS_BRACKET", "GRAND_FINAL"];
+  for (const stage of stages) {
+    const match = doubleElimination.rows.matches.find(
+      row => row.stage === stage && row.status === "PENDING",
+    );
+    assert.ok(match, `missing pending ${stage} match`);
+    match.playerAId = availablePlayers[0].id;
+    match.playerBId = availablePlayers[1].id;
+    await doubleElimination.request(
+      "patch", "/api/tournaments/:id/matches/:matchId/board",
+      { boardNumber: 4 }, { id: "1", matchId: `${match.id}` },
+    );
+    assert.equal(match.boardNumber, 4);
+  }
+  const doubleBoard4 = await doubleElimination.request(
+    "get", "/api/scorer/board-data", {}, {}, { tournamentId: 1, boardNumber: 4 },
+  );
+  for (const stage of stages) {
+    assert.ok(doubleBoard4.matches.some(match => match.stage === stage && match.boardNumber === 4),
+      `${stage} is delivered to its manually assigned board`);
+  }
+});
+
 test("board reassignment cannot move a live match or send another match to its occupied board", async () => {
   const { rows, request } = await harness();
   await request("post", api.tournaments.create.path, {
@@ -441,6 +531,41 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
             groupBestOf: 3, knockoutBestOf: 3,
           },
         });
+        const boardCount = rotation && groupCount === Math.max(1, Math.floor(groupCount / 2)) * 2
+          ? Math.max(1, Math.floor(groupCount / 2))
+          : groupCount;
+        const moveToOtherBoard = (board: number) => board === boardCount ? 1 : board + 1;
+        const boardData = (boardNumber: number) => request(
+          "get", "/api/scorer/board-data", {}, {},
+          { tournamentId: rows.tournaments[0].id, boardNumber },
+        );
+        const assignBoard = (match: any, board: number | null) => request(
+          "patch",
+          "/api/tournaments/:id/matches/:matchId/board",
+          { boardNumber: board },
+          { id: `${rows.tournaments[0].id}`, matchId: `${match.id}` },
+        );
+        const firstGroupMatch = rows.matches.find(
+          match => match.stage === "GROUP" && match.status === "PENDING",
+        );
+        assert.ok(firstGroupMatch, "a pending group match is available for reassignment");
+        const firstGroupIndex = rows.groups
+          .slice()
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .findIndex(group => group.id === firstGroupMatch.groupId);
+        const naturalGroupBoard = rotation
+          ? Math.floor(firstGroupIndex / 2) + 1
+          : firstGroupIndex + 1;
+        await assignBoard(firstGroupMatch, moveToOtherBoard(naturalGroupBoard));
+        assert.ok((await boardData(moveToOtherBoard(naturalGroupBoard))).matches
+          .some(match => match.id === firstGroupMatch.id),
+        "group matches are delivered to the selected board immediately");
+        await assignBoard(firstGroupMatch, null);
+        assert.equal(firstGroupMatch.boardNumber, null);
+        assert.ok((await boardData(naturalGroupBoard)).matches
+          .some(match => match.id === firstGroupMatch.id),
+        "clearing a manual assignment restores the natural group or rotation board");
+
         const result = async (match: any) => {
           const aWins = match.stage !== "GROUP" || match.playerAId < match.playerBId;
           const scoreA = aWins ? Math.ceil(match.bestOf / 2) : 0;
@@ -480,10 +605,6 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
           "semifinal assignments are broadcast immediately to connected scorer clients");
         }
 
-        const boardCount = rotation && groupCount === Math.max(1, Math.floor(groupCount / 2)) * 2
-          ? Math.max(1, Math.floor(groupCount / 2))
-          : groupCount;
-        const moveToOtherBoard = (board: number) => board === boardCount ? 1 : board + 1;
         const manualMain = main.find(m => m.status === "PENDING" && m.playerAId && m.playerBId);
         const manualTp = tp.find(m => m.status === "PENDING" && m.playerAId && m.playerBId);
         assert.ok(manualMain && manualTp, "both brackets have eligible matches after qualification");
@@ -491,13 +612,6 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
         const defaultTpBoard = manualTp.boardNumber;
         const manualMainBoard = moveToOtherBoard(defaultMainBoard || 1);
         const manualTpBoard = moveToOtherBoard(defaultTpBoard || 1);
-        const assignBoard = (match: any, board: number | null) => request(
-          "patch",
-          "/api/tournaments/:id/matches/:matchId/board",
-          { boardNumber: board },
-          { id: `${rows.tournaments[0].id}`, matchId: `${match.id}` },
-        );
-
         await assignBoard(manualMain, manualMainBoard);
         await assignBoard(manualTp, manualTpBoard);
         assert.equal(manualMain.boardNumber, manualMainBoard);
@@ -529,6 +643,10 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
         for (const match of main) {
           if (match.status === "COMPLETED") continue;
           assert.ok(match.playerAId && match.playerBId, `main ${match.roundKey} is playable`);
+          const manuallyAssignedBoard = moveToOtherBoard(match.boardNumber || 1);
+          await assignBoard(match, manuallyAssignedBoard);
+          assert.equal(match.boardNumber, manuallyAssignedBoard);
+          await assignBoard(match, null);
           await result(match);
           if (groupCount === 2 && !rotation && match === main.find(m => m.roundKey === "SF")) {
             const board1 = await request("get", "/api/scorer/board-data", {}, {}, {
@@ -548,6 +666,10 @@ for (let groupCount = 2; groupCount <= 8; groupCount++) {
         for (const match of tp) {
           if (match.status === "COMPLETED") continue;
           assert.ok(match.playerAId && match.playerBId, `consolation ${match.roundKey} is playable`);
+          const manuallyAssignedBoard = moveToOtherBoard(match.boardNumber || 1);
+          await assignBoard(match, manuallyAssignedBoard);
+          assert.equal(match.boardNumber, manuallyAssignedBoard);
+          await assignBoard(match, null);
           await result(match);
         }
         assert.ok(tp.find(m => m.roundKey === "TP_F").winnerId);

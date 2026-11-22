@@ -894,48 +894,64 @@ export default function TournamentDetail() {
     }
   };
 
-  const sortedGroupsForBoards = (() => {
-    const allSorted = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
-    if (
-      settings.groupScheduleMode === 'board_rotation' &&
-      settings.numberOfBoards &&
-      allSorted.length === settings.numberOfBoards * 2
-    ) {
-      const n = settings.numberOfBoards as number;
-      return Array.from({ length: n }, (_, i) => allSorted[i % allSorted.length]);
-    }
-    return allSorted;
-  })();
-  const numBoards = sortedGroupsForBoards.length;
+  const allSortedGroups = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
+  const validBoardRotation = settings.groupScheduleMode === 'board_rotation' &&
+    Number.isInteger(settings.numberOfBoards) &&
+    settings.numberOfBoards > 0 &&
+    allSortedGroups.length === settings.numberOfBoards * 2;
+  const sortedGroupsForBoards = validBoardRotation
+    ? Array.from(
+        { length: settings.numberOfBoards as number },
+        (_, index) => allSortedGroups[index % allSortedGroups.length],
+      )
+    : allSortedGroups;
+  const numBoards = groups.length > 0
+    ? (validBoardRotation ? settings.numberOfBoards as number : groups.length)
+    : Math.max(
+        1,
+        Number.isInteger(settings.numBoards) ? settings.numBoards : 0,
+        ...matches
+          .filter((match: any) => match.stage !== 'GROUP')
+          .reduce((roundCounts: Map<string, number>, match: any) => {
+            const key = `${match.stage}:${match.roundKey}`;
+            roundCounts.set(key, (roundCounts.get(key) || 0) + 1);
+            return roundCounts;
+          }, new Map<string, number>())
+          .values(),
+      );
   const getNaturalBoardNumber = (groupId: number | null) => {
     if (!groupId) return null;
-    const idx = sortedGroupsForBoards.findIndex((g: any) => g.id === groupId);
-    return idx >= 0 ? idx + 1 : null;
+    const idx = allSortedGroups.findIndex((group: any) => group.id === groupId);
+    return idx < 0 ? null : validBoardRotation ? Math.floor(idx / 2) + 1 : idx + 1;
   };
+  const getCurrentBoardNumber = (match: any) =>
+    match.boardNumber ?? match.effectiveBoardNumber ??
+    (match.stage === 'GROUP' ? getNaturalBoardNumber(match.groupId) : null);
   const renderKnockoutBoardControl = (
     match: any,
     playerAName: string,
     playerBName: string,
     bracketName: string,
   ) => {
+    const currentBoardNumber = getCurrentBoardNumber(match);
     if (match.status !== "PENDING") {
-      return match.boardNumber ? (
+      return currentBoardNumber ? (
         <Badge variant="outline" className="text-xs gap-1">
-          <Monitor className="w-3 h-3" /> Board {match.boardNumber}
+          <Monitor className="w-3 h-3" /> Board {currentBoardNumber}
         </Badge>
       ) : null;
     }
-    if (numBoards <= 1 || tournament.isLegacy || !match.playerAId || !match.playerBId) {
-      return match.boardNumber ? (
+    if (numBoards <= 1 || !match.playerAId || !match.playerBId) {
+      return currentBoardNumber ? (
         <Badge variant="outline" className="text-xs gap-1">
-          <Monitor className="w-3 h-3" /> Board {match.boardNumber}
+          <Monitor className="w-3 h-3" /> Board {currentBoardNumber}
         </Badge>
       ) : null;
     }
 
     return (
       <Select
-        value={match.boardNumber ? String(match.boardNumber) : "default"}
+        value={currentBoardNumber ? String(currentBoardNumber) : "default"}
         onValueChange={(value) => {
           const board = value === "default" ? null : parseInt(value, 10);
           setPendingBoardAssign({
@@ -1032,9 +1048,9 @@ export default function TournamentDetail() {
                                     />
                                   </div>
                                   <div className="flex items-center gap-2">
-                                    {match.status === 'PENDING' && numBoards > 1 && !tournament.isLegacy && (
+                                    {match.status === 'PENDING' && numBoards > 1 && match.playerAId && match.playerBId && (
                                       <Select
-                                        value={match.boardNumber ? String(match.boardNumber) : "default"}
+                                        value={getCurrentBoardNumber(match) ? String(getCurrentBoardNumber(match)) : "default"}
                                         onValueChange={(val) => {
                                           const bn = val === "default" ? null : parseInt(val);
                                           const gName = groups.find((g: any) => g.id === match.groupId)?.name || 'Group';
