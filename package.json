@@ -8,6 +8,8 @@
     "build": "tsx script/build.ts",
     "start": "NODE_ENV=production node dist/index.cjs",
     "check": "tsc",
+    "test:unit": "tsx --test tests/*.test.ts",
+    "test:integration": "tsx scripts/run-integration-tests.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {

@@ -760,14 +760,16 @@ export default function TournamentDetail() {
     const tpFirstRound = tpMatchData[0];
     if (!tpFirstRound || groups.length === 0) return labels;
     const matchRefs: Record<number, string> = {};
+    const fullMatches = groups.length - tpFirstRound.matches.length;
     tpFirstRound.matches.forEach((match: any, idx: number) => {
-      const grpA = groups[idx * 2];
-      const grpB = groups[idx * 2 + 1];
+      const isFullMatch = idx < fullMatches;
+      const grpA = groups[isFullMatch ? idx * 2 : fullMatches + idx];
+      const grpB = isFullMatch ? groups[idx * 2 + 1] : undefined;
       labels[match.id] = {
         a: grpA ? `3rd ${grpA.name}` : 'TBD',
-        b: grpB ? `3rd ${grpB.name}` : 'TBD',
+        b: grpB ? `3rd ${grpB.name}` : 'Bye',
       };
-      matchRefs[match.id] = `TP_QF ${idx + 1}`;
+      matchRefs[match.id] = `${tpFirstRound.roundKey} ${idx + 1}`;
     });
     for (let r = 1; r < tpMatchData.length; r++) {
       const prevMatches = tpMatchData[r - 1].matches;
@@ -882,25 +884,101 @@ export default function TournamentDetail() {
     try {
       await apiRequest("PATCH", `/api/tournaments/${tournamentId}/matches/${matchId}/board`, { boardNumber });
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
-      toast({ title: boardNumber ? `Sent to Board ${boardNumber}` : "Board assignment cleared" });
-    } catch {
-      toast({ title: "Error", description: "Failed to assign board.", variant: "destructive" });
+      toast({ title: boardNumber ? `Sent to Board ${boardNumber}` : "Default board restored" });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: error instanceof Error ? error.message : "Failed to assign board.",
+        variant: "destructive",
+      });
     }
   };
 
-  const sortedGroupsForBoards = (() => {
-    const allSorted = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
-    if (settings.groupScheduleMode === 'board_rotation' && settings.numberOfBoards) {
-      const n = settings.numberOfBoards as number;
-      return Array.from({ length: n }, (_, i) => allSorted[i % allSorted.length]);
-    }
-    return allSorted;
-  })();
-  const numBoards = sortedGroupsForBoards.length;
+  const allSortedGroups = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
+  const validBoardRotation = settings.groupScheduleMode === 'board_rotation' &&
+    Number.isInteger(settings.numberOfBoards) &&
+    settings.numberOfBoards > 0 &&
+    allSortedGroups.length === settings.numberOfBoards * 2;
+  const sortedGroupsForBoards = validBoardRotation
+    ? Array.from(
+        { length: settings.numberOfBoards as number },
+        (_, index) => allSortedGroups[index % allSortedGroups.length],
+      )
+    : allSortedGroups;
+  const numBoards = groups.length > 0
+    ? (validBoardRotation ? settings.numberOfBoards as number : groups.length)
+    : Math.max(
+        1,
+        Number.isInteger(settings.numBoards) ? settings.numBoards : 0,
+        ...matches
+          .filter((match: any) => match.stage !== 'GROUP')
+          .reduce((roundCounts: Map<string, number>, match: any) => {
+            const key = `${match.stage}:${match.roundKey}`;
+            roundCounts.set(key, (roundCounts.get(key) || 0) + 1);
+            return roundCounts;
+          }, new Map<string, number>())
+          .values(),
+      );
   const getNaturalBoardNumber = (groupId: number | null) => {
     if (!groupId) return null;
-    const idx = sortedGroupsForBoards.findIndex((g: any) => g.id === groupId);
-    return idx >= 0 ? idx + 1 : null;
+    const idx = allSortedGroups.findIndex((group: any) => group.id === groupId);
+    return idx < 0 ? null : validBoardRotation ? Math.floor(idx / 2) + 1 : idx + 1;
+  };
+  const getCurrentBoardNumber = (match: any) =>
+    match.boardNumber ?? match.effectiveBoardNumber ??
+    (match.stage === 'GROUP' ? getNaturalBoardNumber(match.groupId) : null);
+  const renderKnockoutBoardControl = (
+    match: any,
+    playerAName: string,
+    playerBName: string,
+    bracketName: string,
+  ) => {
+    const currentBoardNumber = getCurrentBoardNumber(match);
+    if (match.status !== "PENDING") {
+      return currentBoardNumber ? (
+        <Badge variant="outline" className="text-xs gap-1">
+          <Monitor className="w-3 h-3" /> Board {currentBoardNumber}
+        </Badge>
+      ) : null;
+    }
+    if (numBoards <= 1 || !match.playerAId || !match.playerBId) {
+      return currentBoardNumber ? (
+        <Badge variant="outline" className="text-xs gap-1">
+          <Monitor className="w-3 h-3" /> Board {currentBoardNumber}
+        </Badge>
+      ) : null;
+    }
+
+    return (
+      <Select
+        value={currentBoardNumber ? String(currentBoardNumber) : "default"}
+        onValueChange={(value) => {
+          const board = value === "default" ? null : parseInt(value, 10);
+          setPendingBoardAssign({
+            matchId: match.id,
+            boardNumber: board,
+            playerAName,
+            playerBName,
+            groupName: bracketName,
+          });
+        }}
+      >
+        <SelectTrigger
+          className="h-7 w-auto text-xs gap-1 px-2 border-green-400 text-green-600"
+          onClick={(event) => event.stopPropagation()}
+          data-testid={`select-board-${match.id}`}
+        >
+          <Monitor className="w-3 h-3" />
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="default">Default</SelectItem>
+          {Array.from({ length: numBoards }, (_, index) => index + 1).map(board => (
+            <SelectItem key={board} value={String(board)}>Board {board}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    );
   };
 
   const renderGroupMatches = () => (
@@ -970,9 +1048,9 @@ export default function TournamentDetail() {
                                     />
                                   </div>
                                   <div className="flex items-center gap-2">
-                                    {match.status === 'PENDING' && numBoards > 1 && !tournament.isLegacy && (
+                                    {match.status === 'PENDING' && numBoards > 1 && match.playerAId && match.playerBId && (
                                       <Select
-                                        value={match.boardNumber ? String(match.boardNumber) : "default"}
+                                        value={getCurrentBoardNumber(match) ? String(getCurrentBoardNumber(match)) : "default"}
                                         onValueChange={(val) => {
                                           const bn = val === "default" ? null : parseInt(val);
                                           const gName = groups.find((g: any) => g.id === match.groupId)?.name || 'Group';
@@ -1064,8 +1142,9 @@ export default function TournamentDetail() {
               const playerA = getPlayer(match.playerAId);
               const playerB = getPlayer(match.playerBId);
               const slotLabel = knockoutSlotLabels[match.id];
-              const labelA = playerA?.name || slotLabel?.a || 'TBD';
-              const labelB = playerB?.name || slotLabel?.b || 'TBD';
+              const isBye = match.status === 'COMPLETED' && Boolean(match.playerAId) !== Boolean(match.playerBId);
+              const labelA = playerA?.name || (isBye ? 'Bye' : slotLabel?.a || 'TBD');
+              const labelB = playerB?.name || (isBye ? 'Bye' : slotLabel?.b || 'TBD');
               const isEditingThis = editingKnockoutMatchId === match.id && tournament.isLegacy;
 
               return (
@@ -1155,6 +1234,7 @@ export default function TournamentDetail() {
                         />
                       </div>
                       <div className="flex items-center gap-2">
+                        {renderKnockoutBoardControl(match, labelA, labelB, "Main knockout")}
                         {match.status === 'COMPLETED' && !tournament.isLegacy && (
                           <Button
                             size="icon"
@@ -1210,8 +1290,9 @@ export default function TournamentDetail() {
               const playerA = getPlayer(match.playerAId);
               const playerB = getPlayer(match.playerBId);
               const slotLabel = tpSlotLabels[match.id];
-              const labelA = playerA?.name || slotLabel?.a || 'TBD';
-              const labelB = playerB?.name || slotLabel?.b || 'TBD';
+              const isBye = match.status === 'COMPLETED' && Boolean(match.playerAId) !== Boolean(match.playerBId);
+              const labelA = playerA?.name || (isBye ? 'Bye' : slotLabel?.a || 'TBD');
+              const labelB = playerB?.name || (isBye ? 'Bye' : slotLabel?.b || 'TBD');
               return (
                 <Card
                   key={match.id}
@@ -1271,6 +1352,7 @@ export default function TournamentDetail() {
                         />
                       </div>
                       <div className="flex items-center gap-2">
+                        {renderKnockoutBoardControl(match, labelA, labelB, "3rd Place Consolation")}
                         {match.status === 'COMPLETED' && !tournament.isLegacy && (
                           <Button
                             size="icon"
@@ -1647,19 +1729,41 @@ export default function TournamentDetail() {
                       </TableHeader>
                       <TableBody>
                         {standings.map((s: any, idx: number) => {
-                          const qualifying = idx < 2;
+                          const mainQualifier = idx < 2;
+                          const thirdPlaceQualifier = hasThirdPlaceBracket && idx === 2;
+                          const highlighted = mainQualifier || thirdPlaceQualifier;
+                          const qualifierRowStyle = mainQualifier
+                            ? "bg-green-50 dark:bg-green-950/30"
+                            : thirdPlaceQualifier
+                              ? "bg-amber-50 dark:bg-amber-950/30"
+                              : "";
+                          const qualifierDotStyle = mainQualifier
+                            ? "bg-green-500"
+                            : thirdPlaceQualifier
+                              ? "bg-amber-500"
+                              : "";
+                          const qualifierTextStyle = mainQualifier
+                            ? "text-green-700 dark:text-green-400"
+                            : thirdPlaceQualifier
+                              ? "text-amber-800 dark:text-amber-300"
+                              : "";
+                          const qualifierPointsStyle = mainQualifier
+                            ? "text-green-600 dark:text-green-400"
+                            : thirdPlaceQualifier
+                              ? "text-amber-700 dark:text-amber-300"
+                              : "text-muted-foreground";
                           return (
                           <TableRow key={s.id} className={cn(
-                            qualifying ? "bg-green-50 dark:bg-green-950/30" : "",
+                            qualifierRowStyle,
                             "hover:bg-muted/40 transition-colors"
                           )}>
                             <TableCell className="py-4 px-3 font-medium text-muted-foreground text-sm">
                               <div className="flex items-center justify-center gap-1.5">
-                                {qualifying && <div className="w-2 h-2 rounded-full bg-green-500" />}
+                                {highlighted && <div className={cn("w-2 h-2 rounded-full", qualifierDotStyle)} />}
                                 {idx + 1}
                               </div>
                             </TableCell>
-                            <TableCell className={cn("py-4 px-3 font-bold text-sm", qualifying && "text-green-700 dark:text-green-400")}>{s.name}</TableCell>
+                            <TableCell className={cn("py-4 px-3 font-bold text-sm", qualifierTextStyle)}>{s.name}</TableCell>
                             <TableCell className="py-4 px-2 text-center tabular-nums text-sm">{s.played}</TableCell>
                             <TableCell className="py-4 px-2 text-center tabular-nums text-green-600 dark:text-green-400 font-medium text-sm">{s.won}</TableCell>
                             <TableCell className="py-4 px-2 text-center tabular-nums text-destructive font-medium text-sm">{s.lost}</TableCell>
@@ -1673,7 +1777,7 @@ export default function TournamentDetail() {
                             </TableCell>
                             <TableCell className={cn(
                               "py-4 px-2 text-center font-bold text-base",
-                              qualifying ? "text-green-600 dark:text-green-400" : "text-muted-foreground"
+                              qualifierPointsStyle
                             )}>{s.pts}</TableCell>
                           </TableRow>
                           );
@@ -2268,12 +2372,12 @@ export default function TournamentDetail() {
               <AlertDialogTitle>
                 {pendingBoardAssign?.boardNumber
                   ? `Send match to Board ${pendingBoardAssign.boardNumber}`
-                  : "Clear board assignment"}
+                  : "Restore default board"}
               </AlertDialogTitle>
               <AlertDialogDescription>
                 {pendingBoardAssign?.boardNumber
-                  ? `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will be queued as the next match on Board ${pendingBoardAssign.boardNumber}'s scorer tablet.`
-                  : `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will be removed from the Next Up queue and return to unassigned.`}
+                  ? `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will be assigned to Board ${pendingBoardAssign.boardNumber}. Any match already in progress will remain unchanged.`
+                  : `${pendingBoardAssign?.playerAName} vs ${pendingBoardAssign?.playerBName} (${pendingBoardAssign?.groupName}) will return to its default board assignment.`}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
