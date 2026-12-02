@@ -1729,19 +1729,41 @@ export default function TournamentDetail() {
                       </TableHeader>
                       <TableBody>
                         {standings.map((s: any, idx: number) => {
-                          const qualifying = idx < 2;
+                          const mainQualifier = idx < 2;
+                          const thirdPlaceQualifier = hasThirdPlaceBracket && idx === 2;
+                          const highlighted = mainQualifier || thirdPlaceQualifier;
+                          const qualifierRowStyle = mainQualifier
+                            ? "bg-green-50 dark:bg-green-950/30"
+                            : thirdPlaceQualifier
+                              ? "bg-amber-50 dark:bg-amber-950/30"
+                              : "";
+                          const qualifierDotStyle = mainQualifier
+                            ? "bg-green-500"
+                            : thirdPlaceQualifier
+                              ? "bg-amber-500"
+                              : "";
+                          const qualifierTextStyle = mainQualifier
+                            ? "text-green-700 dark:text-green-400"
+                            : thirdPlaceQualifier
+                              ? "text-amber-800 dark:text-amber-300"
+                              : "";
+                          const qualifierPointsStyle = mainQualifier
+                            ? "text-green-600 dark:text-green-400"
+                            : thirdPlaceQualifier
+                              ? "text-amber-700 dark:text-amber-300"
+                              : "text-muted-foreground";
                           return (
                           <TableRow key={s.id} className={cn(
-                            qualifying ? "bg-green-50 dark:bg-green-950/30" : "",
+                            qualifierRowStyle,
                             "hover:bg-muted/40 transition-colors"
                           )}>
                             <TableCell className="py-4 px-3 font-medium text-muted-foreground text-sm">
                               <div className="flex items-center justify-center gap-1.5">
-                                {qualifying && <div className="w-2 h-2 rounded-full bg-green-500" />}
+                                {highlighted && <div className={cn("w-2 h-2 rounded-full", qualifierDotStyle)} />}
                                 {idx + 1}
                               </div>
                             </TableCell>
-                            <TableCell className={cn("py-4 px-3 font-bold text-sm", qualifying && "text-green-700 dark:text-green-400")}>{s.name}</TableCell>
+                            <TableCell className={cn("py-4 px-3 font-bold text-sm", qualifierTextStyle)}>{s.name}</TableCell>
                             <TableCell className="py-4 px-2 text-center tabular-nums text-sm">{s.played}</TableCell>
                             <TableCell className="py-4 px-2 text-center tabular-nums text-green-600 dark:text-green-400 font-medium text-sm">{s.won}</TableCell>
                             <TableCell className="py-4 px-2 text-center tabular-nums text-destructive font-medium text-sm">{s.lost}</TableCell>
@@ -1755,7 +1777,7 @@ export default function TournamentDetail() {
                             </TableCell>
                             <TableCell className={cn(
                               "py-4 px-2 text-center font-bold text-base",
-                              qualifying ? "text-green-600 dark:text-green-400" : "text-muted-foreground"
+                              qualifierPointsStyle
                             )}>{s.pts}</TableCell>
                           </TableRow>
                           );

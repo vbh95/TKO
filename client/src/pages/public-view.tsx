@@ -1261,16 +1261,38 @@ export default function PublicView() {
                       </thead>
                       <tbody>
                         {standings.map((player, idx) => {
-                          const qualifying = idx < 2;
+                          const mainQualifier = idx < 2;
+                          const thirdPlaceQualifier = hasThirdPlaceBracket && idx === 2;
+                          const highlighted = mainQualifier || thirdPlaceQualifier;
+                          const qualifierRowStyle = mainQualifier
+                            ? "bg-green-50 dark:bg-green-950/30"
+                            : thirdPlaceQualifier
+                              ? "bg-amber-50 dark:bg-amber-950/30"
+                              : "";
+                          const qualifierDotStyle = mainQualifier
+                            ? "bg-green-500"
+                            : thirdPlaceQualifier
+                              ? "bg-amber-500"
+                              : "";
+                          const qualifierTextStyle = mainQualifier
+                            ? "text-green-700 dark:text-green-400"
+                            : thirdPlaceQualifier
+                              ? "text-amber-800 dark:text-amber-300"
+                              : "";
+                          const qualifierPointsStyle = mainQualifier
+                            ? "text-green-600 dark:text-green-400"
+                            : thirdPlaceQualifier
+                              ? "text-amber-700 dark:text-amber-300"
+                              : "text-muted-foreground";
                           return (
-                            <tr key={player.id} className={cn("border-b last:border-0 hover:bg-muted/40 transition-colors", qualifying && "bg-green-50 dark:bg-green-950/30")} data-testid={`row-standing-${player.id}`}>
+                            <tr key={player.id} className={cn("border-b last:border-0 hover:bg-muted/40 transition-colors", qualifierRowStyle)} data-testid={`row-standing-${player.id}`}>
                               <td className="py-4 px-3 text-sm text-muted-foreground font-medium">
                                 <div className="flex items-center justify-center gap-1.5 text-center">
-                                  {qualifying && <div className="w-2 h-2 rounded-full bg-green-500" />}
+                                  {highlighted && <div className={cn("w-2 h-2 rounded-full", qualifierDotStyle)} />}
                                   {idx + 1}
                                 </div>
                               </td>
-                              <td className={cn("py-4 px-3 font-bold text-sm truncate", qualifying && "text-green-700 dark:text-green-400")}>{player.name}</td>
+                              <td className={cn("py-4 px-3 font-bold text-sm truncate", qualifierTextStyle)}>{player.name}</td>
                               <td className="py-4 px-2 text-center text-sm tabular-nums">{player.played}</td>
                               <td className="py-4 px-2 text-center text-sm tabular-nums text-green-600 dark:text-green-400 font-medium">{player.won}</td>
                               <td className="py-4 px-2 text-center text-sm tabular-nums text-destructive font-medium">{player.lost}</td>
@@ -1284,7 +1306,7 @@ export default function PublicView() {
                               </td>
                               <td className={cn(
                                 "py-4 px-2 text-center font-bold text-base",
-                                qualifying ? "text-green-600 dark:text-green-400" : "text-muted-foreground"
+                                qualifierPointsStyle
                               )}>{player.pts}</td>
                             </tr>
                           );
