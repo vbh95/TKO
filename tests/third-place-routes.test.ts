@@ -494,6 +494,7 @@ for (const boardRotation of [false, true]) {
     assert.ok(bronze.order < final.order, "the bronze match is queued before the main final");
     assert.equal(bronze.bestOf, 1, "the bronze match uses its independent Best of setting");
     assert.equal(bronze.stage, "KNOCKOUT", "the bronze match belongs to the main knockout");
+    assert.equal(bronze.boardNumber, 1, "the bronze match is automatically scheduled on Board 1");
     assert.equal(consolationFinal.stage, "KNOCKOUT");
     assert.ok(consolationFinal.roundKey.startsWith("TP_"), "the consolation final keeps a distinct identity");
 
@@ -531,7 +532,30 @@ for (const boardRotation of [false, true]) {
     "both connected views receive the confirmed bronze participants");
     assert.equal(bronze.status, "PENDING", "assignment never starts the bronze match automatically");
 
+    // Existing tournaments can have the saved final board but no persisted
+    // Bronze board. The tablet feed must infer its default without writing it.
+    bronze.boardNumber = null;
     const finalBoard = final.boardNumber || 1;
+    assert.equal(final.boardNumber, 1, "the saved Main Final assignment is still on Board 1");
+    const board1AfterSemis = await request(
+      "get",
+      "/api/scorer/board-data",
+      {},
+      {},
+      boardSession(1),
+    );
+    const board1Queue = board1AfterSemis.matches
+      .filter((match: any) => match.status === "PENDING" && match.playerAId && match.playerBId && match.boardNumber === 1)
+      .sort((a: any, b: any) => a.order - b.order);
+    assert.equal(board1Queue[0]?.roundKey, "BRONZE",
+      "Board 1's next assigned match is Bronze, ahead of the Main Final");
+    assert.equal(board1Queue[0]?.boardNumber, 1,
+      "the tablet feed infers Bronze's default board for older tournaments");
+    assert.equal(bronze.boardNumber, null,
+      "inferring the board does not modify the saved tournament record");
+    assert.equal(board1AfterSemis.matches.some((match: any) => match.id === final.id), false,
+      "the pending Main Final is withheld from the scorer tablet");
+
     const finalAssignment = await request(
       "patch",
       "/api/tournaments/:id/matches/:matchId/board",
@@ -555,16 +579,34 @@ for (const boardRotation of [false, true]) {
       "direct admin scoring cannot bypass the required match order");
     assert.equal(final.status, "PENDING");
 
-    const bronzeBoard = boardRotation ? 1 : 2;
-    const assignedBronze = await request(
-      "patch",
-      "/api/tournaments/:id/matches/:matchId/board",
-      { boardNumber: bronzeBoard },
-      { id: "1", matchId: `${bronze.id}` },
-    );
-    assert.equal(assignedBronze.boardNumber, bronzeBoard, "manual assignment uses normal board controls");
-    assert.ok(events.some(event => event.type === "board" && event.args[1] === bronzeBoard),
-      "board reassignment notifies the selected tablet immediately");
+    if (!boardRotation) {
+      const manuallyAssignedBronze = await request(
+        "patch",
+        "/api/tournaments/:id/matches/:matchId/board",
+        { boardNumber: 2 },
+        { id: "1", matchId: `${bronze.id}` },
+      );
+      assert.equal(manuallyAssignedBronze.boardNumber, 2, "manual assignment uses normal board controls");
+      assert.ok(events.some(event => event.type === "board" && event.args[1] === 2),
+        "board reassignment notifies the selected tablet immediately");
+      const board2Data = await request(
+        "get",
+        "/api/scorer/board-data",
+        {},
+        {},
+        boardSession(2),
+      );
+      assert.ok(board2Data.matches.some(match => match.id === bronze.id),
+        "a manual Bronze assignment appears on the selected tablet");
+      await request(
+        "patch",
+        "/api/tournaments/:id/matches/:matchId/board",
+        { boardNumber: 1 },
+        { id: "1", matchId: `${bronze.id}` },
+      );
+    }
+
+    const bronzeBoard = 1;
     const bronzeBoardData = await request(
       "get",
       "/api/scorer/board-data",
@@ -574,8 +616,23 @@ for (const boardRotation of [false, true]) {
     );
     assert.ok(bronzeBoardData.matches.some(match => match.id === bronze.id),
       "tablet refresh recovers the manual bronze assignment");
+    const eventsBeforeBronzeFinish = events.length;
     await start(bronze, bronzeBoard);
     await finish(bronze, bronzeBoard);
+    const board1AfterBronze = await request(
+      "get",
+      "/api/scorer/board-data",
+      {},
+      {},
+      boardSession(1),
+    );
+    const board1NextAfterBronze = board1AfterBronze.matches
+      .filter((match: any) => match.status === "PENDING" && match.playerAId && match.playerBId && match.boardNumber === 1)
+      .sort((a: any, b: any) => a.order - b.order)[0];
+    assert.equal(board1NextAfterBronze?.roundKey, "F",
+      "the Main Final appears on Board 1 after Bronze completes");
+    assert.ok(events.slice(eventsBeforeBronzeFinish).some(event => event.type === "board" && event.args[1] === 1),
+      "Board 1 is notified when the Main Final becomes available");
 
     await request("put", api.matches.update.path, {
       scoreA: 1, scoreB: 0,

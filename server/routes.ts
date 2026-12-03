@@ -576,10 +576,15 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
   }
 
   const totalBoards = enableTp && hasValidBoardRotation ? nbBoards : groupsList.length;
-  for (const km of mainSorted) {
+  const scheduledMainMatches = (await storage.getMatchesByTournamentId(tournamentId))
+    .filter(m => m.stage === 'KNOCKOUT' && !m.roundKey.startsWith('TP_'))
+    .sort((a: any, b: any) => a.order - b.order);
+  // Promotion/progression excludes BRONZE, but it still needs a scheduled board
+  // so tablets can offer it before the already-assigned Main Final.
+  for (const km of scheduledMainMatches) {
     if (km.roundKey === firstRoundKey) continue;
     if (km.boardNumber) continue;
-    const roundMatches = mainSorted.filter(m => m.roundKey === km.roundKey);
+    const roundMatches = scheduledMainMatches.filter(m => m.roundKey === km.roundKey);
     const idx = roundMatches.findIndex(m => m.id === km.id);
     const assignedBoard = (idx % totalBoards) + 1;
     await storage.updateMatch(km.id, { boardNumber: assignedBoard } as any);
@@ -2757,14 +2762,36 @@ export async function registerRoutes(
           : [];
       }
 
+      const bronzeBlocksMainFinal = isMainFinalBlockedByBronze(
+        allMatches as any,
+        !!boardSettings.enableBronzeMedalMatch,
+      );
       const knockoutBoardMatches = allMatches.filter(
         match =>
           match.stage !== 'GROUP' &&
+          !(
+            match.stage === 'KNOCKOUT' &&
+            match.roundKey === 'F' &&
+            match.status === 'PENDING' &&
+            bronzeBlocksMainFinal
+          ) &&
           getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
       );
       const totalBoards = getTournamentBoardCount(sortedGroups, boardSettings, allMatches);
 
-      const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches];
+      const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches]
+        .map(match => {
+          if (match.stage === 'GROUP' || match.boardNumber != null) return match;
+          return {
+            ...match,
+            boardNumber: getEffectiveMatchBoardNumber(
+              match,
+              allMatches,
+              sortedGroups,
+              boardSettings,
+            ),
+          };
+        });
 
       let groupMembershipPlayerIds: number[];
       if (isBoardRotation) {
