@@ -864,6 +864,31 @@ test("standalone knockout can enable bronze without changing the disabled defaul
   assert.equal(enabled.rows.tournaments[0].status, "COMPLETED");
 });
 
+for (const rotation of [false, true]) {
+  test(`multi-stage Bronze saves with four actual qualifiers and rotation ${rotation}`, async () => {
+    const { rows, request } = await harness();
+    await request("post", api.tournaments.create.path, {
+      name: "Four actual qualifiers",
+      type: "MULTI_STAGE",
+      randomize: false,
+      playerNames: ["A", "B", "C", "D"],
+      settings: {
+        groupCount: 4,
+        promotedPerGroup: 2,
+        enableBronzeMedalMatch: true,
+        bronzeMedalBestOf: 5,
+        groupScheduleMode: rotation ? "board_rotation" : "standard",
+        numberOfBoards: rotation ? 2 : undefined,
+      },
+    });
+
+    assert.equal(rows.tournaments[0].settings.enableBronzeMedalMatch, true);
+    assert.equal(rows.matches.filter(match => match.roundKey === "BRONZE").length, 1);
+    assert.equal(rows.matches.filter(match => match.roundKey === "QF").length, 4);
+    assert.equal(rows.matches.find(match => match.roundKey === "BRONZE").bestOf, 5);
+  });
+}
+
 test("board reassignment cannot move a live match or send another match to its occupied board", async () => {
   const { rows, request } = await harness();
   await request("post", api.tournaments.create.path, {

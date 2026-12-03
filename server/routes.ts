@@ -35,6 +35,7 @@ import {
 } from "./board-assignment";
 import { withBoardOperationLocks } from "./board-operation-lock";
 import { getTournamentLeaguePoints } from "./league-points";
+import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -1903,14 +1904,13 @@ export async function registerRoutes(
       if (input.settings?.enableBronzeMedalMatch) {
         const groupCount = Number(input.settings.groupCount || 0);
         const promotedPerGroup = Number(input.settings.promotedPerGroup || 2);
-        const knockoutPlayers = input.type === "MULTI_STAGE"
-          ? groupCount * promotedPerGroup
-          : input.playerNames.length;
-        const enoughPlayersForGroups = input.type !== "MULTI_STAGE" ||
-          (groupCount >= 2 && input.playerNames.length >= groupCount * 2);
+        const knockoutPlayers = getMainKnockoutQualifierCount(
+          input.type,
+          input.playerNames.length,
+          groupCount,
+          promotedPerGroup,
+        );
         if (
-          (input.type !== "KNOCKOUT" && input.type !== "MULTI_STAGE") ||
-          !enoughPlayersForGroups ||
           knockoutPlayers < 4 ||
           (input.settings.bronzeMedalBestOf !== undefined &&
             ![1, 3, 5, 7, 9, 11, 21].includes(input.settings.bronzeMedalBestOf))

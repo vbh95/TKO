@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { LayoutShell } from "@/components/layout-shell";
@@ -19,6 +19,7 @@ import { useCreateTournament } from "@/hooks/use-tournaments";
 import { Loader2, Plus, Trash2, Trophy, Users, History, UserPlus, X } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Separator } from "@/components/ui/separator";
+import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
 
 export default function CreateTournament() {
   const [, setLocation] = useLocation();
@@ -77,13 +78,18 @@ export default function CreateTournament() {
     const showR16 = (type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 16;
     const showQF = type === "DOUBLE_ELIMINATION" || ((type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 8);
     const showSF = type === "DOUBLE_ELIMINATION" || ((type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 4);
-    const showBronzeMedalMatch =
-      (type === "KNOCKOUT" || type === "MULTI_STAGE") &&
-      koPlayerCount >= 4 &&
-      (type !== "MULTI_STAGE" || setupPlayerCount >= groupCount * 2) &&
-      showSF;
+    const mainKnockoutQualifierCount = getMainKnockoutQualifierCount(
+      type,
+      setupPlayerCount,
+      groupCount,
+    );
+    const bronzeMedalEligible = mainKnockoutQualifierCount >= 4 && showSF;
     const showTpQF = groupCount >= 5;
     const showTpSF = groupCount >= 3;
+
+    useEffect(() => {
+      if (!bronzeMedalEligible) setEnableBronzeMedalMatch(false);
+    }, [bronzeMedalEligible]);
 
     const handleAddPlayer = () => {
       if (players.length >= 48) return;
@@ -214,8 +220,8 @@ export default function CreateTournament() {
             ...(showTpSF ? { semiFinal: tpSfBestOf } : {}),
             final: tpFBestOf,
           } : undefined,
-          enableBronzeMedalMatch: showBronzeMedalMatch && enableBronzeMedalMatch ? true : undefined,
-          bronzeMedalBestOf: showBronzeMedalMatch && enableBronzeMedalMatch
+          enableBronzeMedalMatch: bronzeMedalEligible && enableBronzeMedalMatch ? true : undefined,
+          bronzeMedalBestOf: bronzeMedalEligible && enableBronzeMedalMatch
             ? bronzeMedalBestOf
             : undefined,
         }
@@ -451,25 +457,35 @@ export default function CreateTournament() {
                       </div>
                     )}
 
-                    {showBronzeMedalMatch && (
-                      <div className="space-y-3 border rounded-xl p-3 bg-orange-50/50 dark:bg-orange-950/20 border-orange-200/60 dark:border-orange-800/40">
+                    <div className="space-y-3 border rounded-xl p-3 bg-orange-50/50 dark:bg-orange-950/20 border-orange-200/60 dark:border-orange-800/40">
                         <div className="space-y-2">
                           <div className="flex items-center justify-between gap-4">
-                            <Label htmlFor="enableBronzeMedalMatch" className="cursor-pointer">
+                            <Label
+                              htmlFor="enableBronzeMedalMatch"
+                              className={bronzeMedalEligible
+                                ? "cursor-pointer"
+                                : "cursor-not-allowed text-muted-foreground"}
+                            >
                               Bronze Medal Match
                             </Label>
                             <Switch
                               id="enableBronzeMedalMatch"
                               checked={enableBronzeMedalMatch}
                               onCheckedChange={setEnableBronzeMedalMatch}
+                              disabled={!bronzeMedalEligible}
                               data-testid="toggle-bronze-medal-match"
                             />
                           </div>
                           <p className="text-xs text-muted-foreground">
                             The two losing semifinalists from the main knockout play to determine 3rd and 4th place overall.
                           </p>
+                          {!bronzeMedalEligible && (
+                            <p className="text-xs text-muted-foreground" data-testid="text-bronze-requirement">
+                              Requires at least 4 players in the main knockout.
+                            </p>
+                          )}
                         </div>
-                        {enableBronzeMedalMatch && (
+                        {bronzeMedalEligible && enableBronzeMedalMatch && (
                           <div className="space-y-1.5">
                             <Label htmlFor="bronzeMedalBestOf" className="text-xs text-muted-foreground">
                               Best of
@@ -492,7 +508,6 @@ export default function CreateTournament() {
                           </div>
                         )}
                       </div>
-                    )}
 
                     {groupCount >= (type === "MULTI_STAGE" ? 2 : 4) && groupScheduleMode === 'board_rotation' && (
                       <div className="space-y-2">
