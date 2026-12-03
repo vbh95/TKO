@@ -285,9 +285,13 @@ export default function LeagueDetail() {
             <span className="font-medium text-foreground">Points:</span>
             <span>Group Stage — 5</span>
             <span className="text-border">|</span>
+            <span>R16 — 8 (Bronze-enabled events)</span>
+            <span className="text-border">|</span>
             <span>QF — 10</span>
             <span className="text-border">|</span>
-            <span>SF — 20</span>
+            <span>SF / 4th Place — 20</span>
+            <span className="text-border">|</span>
+            <span>3rd Place (Bronze) — 25 when enabled</span>
             <span className="text-border">|</span>
             <span>Runner-Up — 30</span>
             <span className="text-border">|</span>

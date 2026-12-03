@@ -173,6 +173,8 @@ export default function BoardView() {
 
   const currentMatch = matches.find(m => m.status === 'IN_PROGRESS');
   const nextPending = matches.find(m => m.status === 'PENDING');
+  const currentMatchIsBronze = currentMatch?.roundKey === 'BRONZE';
+  const nextPendingIsBronze = nextPending?.roundKey === 'BRONZE';
 
   return (
     <div className="min-h-screen bg-background" data-testid="board-view">
@@ -211,13 +213,16 @@ export default function BoardView() {
 
       <div className="container max-w-3xl mx-auto px-4 pb-12 space-y-6">
         {currentMatch && (
-          <Card className={currentMatch.roundKey?.startsWith('TP_') ? "border-2 border-amber-500 shadow-xl overflow-hidden" : "border-2 border-primary shadow-xl overflow-hidden"} data-testid="card-current-match">
-            <CardHeader className={currentMatch.roundKey?.startsWith('TP_') ? "bg-amber-500/10 border-b pb-3" : "bg-primary/10 border-b pb-3"}>
+          <Card className={currentMatchIsBronze ? "border-2 border-orange-800 shadow-xl overflow-hidden" : currentMatch.roundKey?.startsWith('TP_') ? "border-2 border-amber-500 shadow-xl overflow-hidden" : "border-2 border-primary shadow-xl overflow-hidden"} data-testid="card-current-match">
+            <CardHeader className={currentMatchIsBronze ? "bg-orange-700/10 border-b pb-3" : currentMatch.roundKey?.startsWith('TP_') ? "bg-amber-500/10 border-b pb-3" : "bg-primary/10 border-b pb-3"}>
               <CardTitle className="text-lg flex items-center gap-2">
                 <span className="w-3 h-3 bg-green-500 rounded-full animate-pulse" />
                 Now Playing
                 {currentMatch.roundKey?.startsWith('TP_') && (
                   <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                )}
+                {currentMatchIsBronze && (
+                  <Badge className="text-xs bg-orange-800 text-white border-orange-900">Bronze Medal Match</Badge>
                 )}
                 {liveScoring && (
                   <span className="text-xs text-muted-foreground ml-auto">
@@ -327,12 +332,15 @@ export default function BoardView() {
         )}
 
         {!currentMatch && nextPending && (
-          <Card className={nextPending.roundKey?.startsWith('TP_') ? "border border-dashed border-amber-400/70" : "border border-dashed border-primary/50"} data-testid="card-next-match">
+          <Card className={nextPendingIsBronze ? "border border-dashed border-orange-700/70" : nextPending.roundKey?.startsWith('TP_') ? "border border-dashed border-amber-400/70" : "border border-dashed border-primary/50"} data-testid="card-next-match">
             <CardHeader className="pb-3">
               <CardTitle className="text-lg text-muted-foreground flex items-center gap-2">
                 Up Next
                 {nextPending.roundKey?.startsWith('TP_') && (
                   <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                )}
+                {nextPendingIsBronze && (
+                  <Badge className="text-xs bg-orange-800 text-white border-orange-900">Bronze Medal Match</Badge>
                 )}
               </CardTitle>
             </CardHeader>

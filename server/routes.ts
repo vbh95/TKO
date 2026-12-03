@@ -23,11 +23,18 @@ import {
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
 import {
+  BRONZE_MEDAL_ROUND_KEY,
+  getBronzeMedalMatchUpdate,
+  isBronzeMedalMatch,
+  isMainFinalBlockedByBronze,
+} from "./bronze-medal-match";
+import {
   getDefaultMatchBoardNumber,
   getEffectiveMatchBoardNumber,
   getTournamentBoardCount,
 } from "./board-assignment";
 import { withBoardOperationLocks } from "./board-operation-lock";
+import { getTournamentLeaguePoints } from "./league-points";
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -150,7 +157,9 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
   const allMatches = await storage.getMatchesByTournamentId(tournamentId);
   const groupMatches = allMatches.filter(m => m.stage === 'GROUP');
   const knockoutMatches = allMatches.filter(m => m.stage === 'KNOCKOUT');
-  const mainKoMatches = knockoutMatches.filter(m => !m.roundKey.startsWith('TP_'));
+  const mainKoMatches = knockoutMatches.filter(m =>
+    !m.roundKey.startsWith('TP_') && m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+  );
   const tpKoMatches = knockoutMatches.filter(m => m.roundKey.startsWith('TP_'));
   if (mainKoMatches.length === 0) return;
 
@@ -568,10 +577,15 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
   }
 
   const totalBoards = enableTp && hasValidBoardRotation ? nbBoards : groupsList.length;
-  for (const km of mainSorted) {
+  const scheduledMainMatches = (await storage.getMatchesByTournamentId(tournamentId))
+    .filter(m => m.stage === 'KNOCKOUT' && !m.roundKey.startsWith('TP_'))
+    .sort((a: any, b: any) => a.order - b.order);
+  // Promotion/progression excludes BRONZE, but it still needs a scheduled board
+  // so tablets can offer it before the already-assigned Main Final.
+  for (const km of scheduledMainMatches) {
     if (km.roundKey === firstRoundKey) continue;
     if (km.boardNumber) continue;
-    const roundMatches = mainSorted.filter(m => m.roundKey === km.roundKey);
+    const roundMatches = scheduledMainMatches.filter(m => m.roundKey === km.roundKey);
     const idx = roundMatches.findIndex(m => m.id === km.id);
     const assignedBoard = (idx % totalBoards) + 1;
     await storage.updateMatch(km.id, { boardNumber: assignedBoard } as any);
@@ -599,8 +613,13 @@ async function pickKnockoutScorer(tournamentId: number, excludePlayerIds: number
   try {
     const playersList = await storage.getPlayersByTournamentId(tournamentId);
     const allMatches = await storage.getMatchesByTournamentId(tournamentId);
-    const knockoutMatches = allMatches.filter(m => m.stage === 'KNOCKOUT');
-    const targetMatch = targetMatchId ? knockoutMatches.find(m => m.id === targetMatchId) : null;
+    const allKnockoutMatches = allMatches.filter(m => m.stage === 'KNOCKOUT');
+    const knockoutMatches = allKnockoutMatches.filter(
+      m => m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+    );
+    const targetMatch = targetMatchId
+      ? allKnockoutMatches.find(m => m.id === targetMatchId) || null
+      : null;
 
     const sorted = [...knockoutMatches].sort((a: any, b: any) => a.order - b.order);
     const roundKeys: string[] = [];
@@ -616,7 +635,7 @@ async function pickKnockoutScorer(tournamentId: number, excludePlayerIds: number
 
     const sameRoundScorerIds = new Set<number>();
     if (targetMatch) {
-      const sameRoundMatches = knockoutMatches.filter(m => m.roundKey === targetMatch.roundKey && m.id !== targetMatch.id);
+      const sameRoundMatches = allKnockoutMatches.filter(m => m.roundKey === targetMatch.roundKey && m.id !== targetMatch.id);
       for (const m of sameRoundMatches) {
         if (m.scorerId) sameRoundScorerIds.add(m.scorerId);
       }
@@ -727,6 +746,43 @@ async function advanceThirdPlaceMatch(
     shareToken,
   );
   return updated;
+}
+
+async function syncBronzeMedalMatch(
+  tournamentId: number,
+  settings: TournamentSettings | undefined,
+  shareToken: string | null,
+): Promise<any | null> {
+  if (!settings?.enableBronzeMedalMatch) return null;
+  const [groups, initialMatches] = await Promise.all([
+    storage.getGroupsByTournamentId(tournamentId),
+    storage.getMatchesByTournamentId(tournamentId),
+  ]);
+  const boardCount = getTournamentBoardCount(groups, settings, initialMatches);
+  return withBoardOperationLocks(
+    tournamentId,
+    Array.from({ length: boardCount }, (_, index) => index + 1),
+    async () => {
+      const matches = await storage.getMatchesByTournamentId(tournamentId);
+      const progression = getBronzeMedalMatchUpdate(matches as any);
+      if (!progression || !matches.some(match => match.id === progression.matchId)) return null;
+
+      const updated = await storage.updateMatch(progression.matchId, progression.updates as any);
+      emitMatchUpdate(tournamentId, shareToken, updated);
+      const refreshedMatches = await storage.getMatchesByTournamentId(tournamentId);
+      const currentMatches = refreshedMatches.map(match =>
+        match.id === updated.id ? updated : match,
+      );
+      const boardNumber = getEffectiveMatchBoardNumber(
+        updated,
+        currentMatches,
+        groups,
+        settings,
+      );
+      if (boardNumber) emitBoardMatchUpdate(tournamentId, boardNumber, updated);
+      return updated;
+    },
+  );
 }
 
 async function deduplicateRoundScorers(tournamentId: number, shareToken: string | null) {
@@ -1844,6 +1900,27 @@ export async function registerRoutes(
         }
       }
 
+      if (input.settings?.enableBronzeMedalMatch) {
+        const groupCount = Number(input.settings.groupCount || 0);
+        const promotedPerGroup = Number(input.settings.promotedPerGroup || 2);
+        const knockoutPlayers = input.type === "MULTI_STAGE"
+          ? groupCount * promotedPerGroup
+          : input.playerNames.length;
+        const enoughPlayersForGroups = input.type !== "MULTI_STAGE" ||
+          (groupCount >= 2 && input.playerNames.length >= groupCount * 2);
+        if (
+          (input.type !== "KNOCKOUT" && input.type !== "MULTI_STAGE") ||
+          !enoughPlayersForGroups ||
+          knockoutPlayers < 4 ||
+          (input.settings.bronzeMedalBestOf !== undefined &&
+            ![1, 3, 5, 7, 9, 11, 21].includes(input.settings.bronzeMedalBestOf))
+        ) {
+          return res.status(400).json({
+            message: "The Bronze Medal Match requires a main knockout with two semifinals.",
+          });
+        }
+      }
+
       const tournament = await storage.createTournament({
         name: input.name,
         type: input.type,
@@ -2114,6 +2191,21 @@ export async function registerRoutes(
             }
 
             const currentMatches = await storage.getMatchesByTournamentId(tournamentId);
+            if (
+              currentMatch.stage === 'KNOCKOUT' &&
+              currentMatch.roundKey === 'F' &&
+              isMainFinalBlockedByBronze(
+                currentMatches as any,
+                !!settings.enableBronzeMedalMatch,
+              )
+            ) {
+              return {
+                error: {
+                  status: 409,
+                  message: "Complete the Bronze Medal Match before assigning the Main Final",
+                },
+              };
+            }
             const currentBoard = getEffectiveMatchBoardNumber(currentMatch, currentMatches, groups, settings);
             if (currentBoard !== oldBoardForLock) {
               return { retryWithBoard: currentBoard || targetBoardNumber };
@@ -2208,6 +2300,17 @@ export async function registerRoutes(
     if (!tournament || !(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) return res.status(401).json({ message: "Unauthorized" });
     
     const input = api.matches.update.input.parse(req.body);
+    if (
+      match.stage === 'KNOCKOUT' &&
+      match.roundKey === 'F' &&
+      input.scoreA + input.scoreB > 0 &&
+      isMainFinalBlockedByBronze(
+        await storage.getMatchesByTournamentId(match.tournamentId) as any,
+        !!(tournament.settings as any)?.enableBronzeMedalMatch,
+      )
+    ) {
+      return res.status(409).json({ message: "Complete the Bronze Medal Match before recording the Main Final" });
+    }
     
     const isReset = input.scoreA === 0 && input.scoreB === 0;
 
@@ -2264,9 +2367,12 @@ export async function registerRoutes(
         const knockoutMatches = await storage.getMatchesByTournamentId(match.tournamentId);
         const koOnly = knockoutMatches.filter(m => m.stage === 'KNOCKOUT');
         const isThirdPlaceMatch = match.roundKey.startsWith('TP_');
+        const isBronzeMatch = isBronzeMedalMatch(match as any);
         const relevantKo = isThirdPlaceMatch
           ? koOnly.filter(m => m.roundKey.startsWith('TP_'))
-          : koOnly.filter(m => !m.roundKey.startsWith('TP_'));
+          : koOnly.filter(m =>
+              !m.roundKey.startsWith('TP_') && m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+            );
         const sorted = [...relevantKo].sort((a: any, b: any) => a.order - b.order);
         const roundKeys: string[] = [];
         for (const m of sorted) {
@@ -2281,7 +2387,7 @@ export async function registerRoutes(
             winnerId,
             tournamentData?.shareToken || null,
           );
-        } else {
+        } else if (!isBronzeMatch) {
           for (let r = 0; r < roundKeys.length - 1; r++) {
             const currentRKey = roundKeys[r];
             const nextRKey = roundKeys[r + 1];
@@ -2334,6 +2440,13 @@ export async function registerRoutes(
             }
           }
         }
+        if (!isThirdPlaceMatch) {
+          await syncBronzeMedalMatch(
+            match.tournamentId,
+            tournamentData?.settings as TournamentSettings | undefined,
+            tournamentData?.shareToken || null,
+          );
+        }
 
         await deduplicateRoundScorers(match.tournamentId, tournamentData?.shareToken || null);
       }
@@ -2348,6 +2461,7 @@ export async function registerRoutes(
         if (shouldCompleteTournament(
           allMatchesForComplete as any,
           !!(tournament.settings as any)?.enableThirdPlaceBracket,
+          !!(tournament.settings as any)?.enableBronzeMedalMatch,
         )) {
           await storage.updateTournament(match.tournamentId, { status: "COMPLETED" });
         } else if (match.roundKey.startsWith('TP_') && tournament.status === "COMPLETED") {
@@ -2649,14 +2763,36 @@ export async function registerRoutes(
           : [];
       }
 
+      const bronzeBlocksMainFinal = isMainFinalBlockedByBronze(
+        allMatches as any,
+        !!boardSettings.enableBronzeMedalMatch,
+      );
       const knockoutBoardMatches = allMatches.filter(
         match =>
           match.stage !== 'GROUP' &&
+          !(
+            match.stage === 'KNOCKOUT' &&
+            match.roundKey === 'F' &&
+            match.status === 'PENDING' &&
+            bronzeBlocksMainFinal
+          ) &&
           getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
       );
       const totalBoards = getTournamentBoardCount(sortedGroups, boardSettings, allMatches);
 
-      const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches];
+      const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches]
+        .map(match => {
+          if (match.stage === 'GROUP' || match.boardNumber != null) return match;
+          return {
+            ...match,
+            boardNumber: getEffectiveMatchBoardNumber(
+              match,
+              allMatches,
+              sortedGroups,
+              boardSettings,
+            ),
+          };
+        });
 
       let groupMembershipPlayerIds: number[];
       if (isBoardRotation) {
@@ -2715,6 +2851,18 @@ export async function registerRoutes(
         }
 
         const settings = (tournament?.settings || {}) as TournamentSettings;
+        if (
+          match.stage === 'KNOCKOUT' &&
+          match.roundKey === 'F' &&
+          isMainFinalBlockedByBronze(allMatches as any, !!settings.enableBronzeMedalMatch)
+        ) {
+          return {
+            error: {
+              status: 409,
+              message: "Complete the Bronze Medal Match before starting the Main Final",
+            },
+          };
+        }
         const effectiveBoard = getEffectiveMatchBoardNumber(match, allMatches, groups, settings);
         if (effectiveBoard !== boardNumber) {
           return { error: { status: 403, message: "Match is not assigned to this board" } };
@@ -2818,6 +2966,13 @@ export async function registerRoutes(
       });
 
       const tournament = await storage.getTournament(tournamentId);
+      if (match.stage === 'KNOCKOUT' && match.roundKey === 'SF') {
+        await syncBronzeMedalMatch(
+          tournamentId,
+          tournament?.settings as TournamentSettings | undefined,
+          tournament?.shareToken || null,
+        );
+      }
       emitMatchUpdate(tournamentId, tournament?.shareToken || null, updatedMatch);
       emitBoardMatchUpdate(tournamentId, boardNumber, updatedMatch);
 
@@ -2837,6 +2992,18 @@ export async function registerRoutes(
       const { tournamentId, boardNumber } = req.boardSession;
       if (match.tournamentId !== tournamentId) {
         return res.status(403).json({ message: "Match does not belong to this tournament" });
+      }
+
+      const scoreTournament = await storage.getTournament(tournamentId);
+      if (
+        match.stage === 'KNOCKOUT' &&
+        match.roundKey === 'F' &&
+        isMainFinalBlockedByBronze(
+          await storage.getMatchesByTournamentId(tournamentId) as any,
+          !!(scoreTournament?.settings as any)?.enableBronzeMedalMatch,
+        )
+      ) {
+        return res.status(409).json({ message: "Complete the Bronze Medal Match before scoring the Main Final" });
       }
 
       const { scoreA, scoreB } = req.body;
@@ -2933,9 +3100,12 @@ export async function registerRoutes(
             const knockoutMatches = await storage.getMatchesByTournamentId(tournamentId);
             const koOnly = knockoutMatches.filter(m => m.stage === 'KNOCKOUT');
             const isThirdPlaceMatch = match.roundKey.startsWith('TP_');
+            const isBronzeMatch = isBronzeMedalMatch(match as any);
             const relevantKo = isThirdPlaceMatch
               ? koOnly.filter(m => m.roundKey.startsWith('TP_'))
-              : koOnly.filter(m => !m.roundKey.startsWith('TP_'));
+              : koOnly.filter(m =>
+                  !m.roundKey.startsWith('TP_') && m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+                );
             const sorted = [...relevantKo].sort((a: any, b: any) => a.order - b.order);
             const roundKeys: string[] = [];
             for (const m of sorted) {
@@ -2950,7 +3120,7 @@ export async function registerRoutes(
                 winnerId,
                 tournament?.shareToken || null,
               );
-            } else {
+            } else if (!isBronzeMatch) {
               for (let r = 0; r < roundKeys.length - 1; r++) {
                 const currentRKey = roundKeys[r];
                 const nextRKey = roundKeys[r + 1];
@@ -3003,6 +3173,13 @@ export async function registerRoutes(
                 }
               }
             }
+            if (!isThirdPlaceMatch) {
+              await syncBronzeMedalMatch(
+                tournamentId,
+                tournament?.settings as TournamentSettings | undefined,
+                tournament?.shareToken || null,
+              );
+            }
           }
 
           await deduplicateRoundScorers(tournamentId, tournament?.shareToken || null);
@@ -3019,6 +3196,7 @@ export async function registerRoutes(
           if (shouldCompleteTournament(
             allMatchesCheck as any,
             !!settings.enableThirdPlaceBracket,
+            !!settings.enableBronzeMedalMatch,
           )) {
             await storage.updateTournament(tournamentId, { status: "COMPLETED" });
           } else if (match.roundKey.startsWith('TP_') && tournament?.status === "COMPLETED") {
@@ -3224,27 +3402,13 @@ export async function registerRoutes(
 
     const leagueTournaments = await storage.getTournamentsByLeagueId(leagueId);
 
-    const STAGE_POINTS: Record<string, number> = {
-      'GROUP': 5,
-      'QF': 10,
-      'SF': 20,
-      'RUNNER_UP': 30,
-      'WINNER': 40,
-    };
-
     const playerAgg: Record<string, { name: string; points: number; legsWon: number; legsLost: number; tournaments: number; wins: number }> = {};
 
     for (const t of leagueTournaments) {
       const allMatches = await storage.getMatchesByTournamentId(t.id);
       const playersList = await storage.getPlayersByTournamentId(t.id);
       const completedMatches = allMatches.filter(m => m.status === 'COMPLETED');
-
-      const eliminationMatches = completedMatches.filter(m =>
-        m.stage === 'KNOCKOUT' || m.stage === 'WINNERS_BRACKET' || m.stage === 'LOSERS_BRACKET' || m.stage === 'GRAND_FINAL'
-      );
-      const finalMatch = eliminationMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
-      const sfMatches = eliminationMatches.filter(m => m.roundKey === 'SF');
-      const qfMatches = eliminationMatches.filter(m => m.roundKey === 'QF');
+      const finalMatch = completedMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
 
       for (const player of playersList) {
         const key = player.name.replace(/\s+/g, ' ').toLowerCase().trim();
@@ -3256,26 +3420,22 @@ export async function registerRoutes(
 
         if (playerMatches.length === 0) continue;
 
-        playerMatches.forEach(m => {
-          const isA = m.playerAId === player.id;
-          playerAgg[key].legsWon += isA ? (m.scoreA || 0) : (m.scoreB || 0);
-          playerAgg[key].legsLost += isA ? (m.scoreB || 0) : (m.scoreA || 0);
-        });
+        // Bronze determines placement, not league table tie-break totals.
+        playerMatches
+          .filter(match => match.roundKey !== BRONZE_MEDAL_ROUND_KEY)
+          .forEach(m => {
+            const isA = m.playerAId === player.id;
+            playerAgg[key].legsWon += isA ? (m.scoreA || 0) : (m.scoreB || 0);
+            playerAgg[key].legsLost += isA ? (m.scoreB || 0) : (m.scoreA || 0);
+          });
 
-        let stage = 'GROUP';
-        if (finalMatch && finalMatch.winnerId === player.id) {
-          stage = 'WINNER';
-        } else if (finalMatch && (finalMatch.playerAId === player.id || finalMatch.playerBId === player.id)) {
-          stage = 'RUNNER_UP';
-        } else if (sfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'SF';
-        } else if (qfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'QF';
-        }
-
-        playerAgg[key].points += STAGE_POINTS[stage] || 0;
+        playerAgg[key].points += getTournamentLeaguePoints(
+          player.id,
+          allMatches,
+          !!(t.settings as any)?.enableBronzeMedalMatch,
+        );
         playerAgg[key].tournaments += 1;
-        if (stage === 'WINNER') playerAgg[key].wins += 1;
+        if (finalMatch?.winnerId === player.id) playerAgg[key].wins += 1;
       }
     }
 
@@ -3481,14 +3641,6 @@ export async function registerRoutes(
 
     const leagueTournaments = await storage.getTournamentsByLeagueId(league.id);
 
-    const STAGE_POINTS: Record<string, number> = {
-      'GROUP': 5,
-      'QF': 10,
-      'SF': 20,
-      'RUNNER_UP': 30,
-      'WINNER': 40,
-    };
-
     const playerAgg: Record<string, { name: string; points: number; legsWon: number; legsLost: number; tournaments: number; wins: number }> = {};
     const playerMatches: Record<string, Array<{
       tournamentName: string;
@@ -3519,6 +3671,7 @@ export async function registerRoutes(
         storage.getPlayersByTournamentId(t.id),
       ]);
       const completedMatches = allMatches.filter(m => m.status === 'COMPLETED');
+      const finalMatch = completedMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
 
       const tNotes = Date.now();
       const notesList = await storage.getMatchNotesByMatchIds(completedMatches.map(m => m.id));
@@ -3527,13 +3680,6 @@ export async function registerRoutes(
         matchNoteMap[note.matchId] = note;
       }
       console.log(`[perf] league ${league.id} tournament ${t.id} fetch=${Date.now() - tT}ms notes(${completedMatches.length})=${Date.now() - tNotes}ms`);
-
-      const eliminationMatches = completedMatches.filter(m =>
-        m.stage === 'KNOCKOUT' || m.stage === 'WINNERS_BRACKET' || m.stage === 'LOSERS_BRACKET' || m.stage === 'GRAND_FINAL'
-      );
-      const finalMatch = eliminationMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
-      const sfMatches = eliminationMatches.filter(m => m.roundKey === 'SF');
-      const qfMatches = eliminationMatches.filter(m => m.roundKey === 'QF');
 
       for (const player of playersList) {
         const key = player.name.replace(/\s+/g, ' ').toLowerCase().trim();
@@ -3548,8 +3694,11 @@ export async function registerRoutes(
 
         pMatches.forEach(m => {
           const isA = m.playerAId === player.id;
-          playerAgg[key].legsWon += isA ? (m.scoreA || 0) : (m.scoreB || 0);
-          playerAgg[key].legsLost += isA ? (m.scoreB || 0) : (m.scoreA || 0);
+          // Keep the match visible in history while excluding it from league rankings.
+          if (m.roundKey !== BRONZE_MEDAL_ROUND_KEY) {
+            playerAgg[key].legsWon += isA ? (m.scoreA || 0) : (m.scoreB || 0);
+            playerAgg[key].legsLost += isA ? (m.scoreB || 0) : (m.scoreA || 0);
+          }
 
           const opponent = isA ? m.playerB : m.playerA;
           const note = matchNoteMap[m.id];
@@ -3586,20 +3735,13 @@ export async function registerRoutes(
           });
         });
 
-        let stage = 'GROUP';
-        if (finalMatch && finalMatch.winnerId === player.id) {
-          stage = 'WINNER';
-        } else if (finalMatch && (finalMatch.playerAId === player.id || finalMatch.playerBId === player.id)) {
-          stage = 'RUNNER_UP';
-        } else if (sfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'SF';
-        } else if (qfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'QF';
-        }
-
-        playerAgg[key].points += STAGE_POINTS[stage] || 0;
+        playerAgg[key].points += getTournamentLeaguePoints(
+          player.id,
+          allMatches,
+          !!(t.settings as any)?.enableBronzeMedalMatch,
+        );
         playerAgg[key].tournaments += 1;
-        if (stage === 'WINNER') playerAgg[key].wins += 1;
+        if (finalMatch?.winnerId === player.id) playerAgg[key].wins += 1;
       }
     }
     console.log(`[perf] league ${league.id} tournament loop done=${Date.now() - t0}ms`);
@@ -3660,6 +3802,7 @@ export async function registerRoutes(
     const labels: Record<string, string> = {
       QF: "Quarter Final",
       SF: "Semi Final",
+      BRONZE: "Bronze Medal Match",
       F: "Final",
       GF: "Grand Final",
       group: "Group Stage",

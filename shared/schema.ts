@@ -327,6 +327,7 @@ export type TournamentSettings = {
   groupCount?: number;
   groupBestOf?: number;
   knockoutBestOf?: number;
+  useSets?: boolean;
   knockoutBestOfByRound?: {
     lastSixteen?: number;
     quarterFinal?: number;
@@ -340,7 +341,10 @@ export type TournamentSettings = {
   pointsForLoss?: number;
   groupScheduleMode?: 'standard' | 'board_rotation';
   numberOfBoards?: number;
+  numBoards?: number;
   enableThirdPlaceBracket?: boolean;
+  enableBronzeMedalMatch?: boolean;
+  bronzeMedalBestOf?: number;
   thirdPlaceBestOfByRound?: {
     quarterFinal?: number;
     semiFinal?: number;

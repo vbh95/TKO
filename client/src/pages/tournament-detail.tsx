@@ -628,7 +628,7 @@ export default function TournamentDetail() {
 
     const nonGroupRounds: { roundKey: string; matches: any[] }[] = [];
     if (nonGroupMatches.length > 0) {
-      const roundOrder: Record<string, number> = { R32: 1, R16: 2, QF: 3, SF: 4, F: 5 };
+      const roundOrder: Record<string, number> = { R32: 1, R16: 2, QF: 3, SF: 4, BRONZE: 4.5, F: 5 };
       const roundKeys = Array.from(new Set(nonGroupMatches.map((m: any) => m.roundKey))) as string[];
       roundKeys.sort((a: string, b: string) => (roundOrder[a] || 0) - (roundOrder[b] || 0));
       for (const rk of roundKeys) {
@@ -654,6 +654,7 @@ export default function TournamentDetail() {
     switch (roundKey) {
       case 'QF': return 'Quarter-Finals';
       case 'SF': return 'Semi-Finals';
+      case 'BRONZE': return 'Bronze Medal Match';
       case 'F': return 'Final';
       case 'R16': return 'Round of 16';
       case 'R32': return 'Round of 32';
@@ -662,8 +663,12 @@ export default function TournamentDetail() {
   };
 
   const knockoutSlotLabels = (() => {
-    const knockoutMatches = matches.filter((m: any) => m.stage === 'KNOCKOUT' && !m.roundKey?.startsWith('TP_'));
-    if (knockoutMatches.length === 0 || groups.length === 0) return {};
+    const knockoutMatches = matches.filter((m: any) =>
+      m.stage === 'KNOCKOUT' &&
+      !m.roundKey?.startsWith('TP_') &&
+      m.roundKey !== 'BRONZE',
+    );
+    if (knockoutMatches.length === 0) return {};
 
     const sorted = [...knockoutMatches].sort((a: any, b: any) => a.order - b.order);
     const roundKeys = [] as string[];
@@ -673,6 +678,17 @@ export default function TournamentDetail() {
 
     const labels: Record<number, { a: string; b: string }> = {};
     const matchRefs: Record<number, string> = {};
+
+    const bronzeMatch = matches.find((match: any) =>
+      match.stage === 'KNOCKOUT' && match.roundKey === 'BRONZE',
+    );
+    if (bronzeMatch) {
+      labels[bronzeMatch.id] = {
+        a: 'Loser of Semi Final 1',
+        b: 'Loser of Semi Final 2',
+      };
+    }
+    if (groups.length === 0) return labels;
 
     const firstRoundKey = roundKeys[0];
     const firstRoundMatches = sorted.filter((m: any) => m.roundKey === firstRoundKey);
@@ -1146,6 +1162,7 @@ export default function TournamentDetail() {
               const labelA = playerA?.name || (isBye ? 'Bye' : slotLabel?.a || 'TBD');
               const labelB = playerB?.name || (isBye ? 'Bye' : slotLabel?.b || 'TBD');
               const isEditingThis = editingKnockoutMatchId === match.id && tournament.isLegacy;
+              const isBronzeMedalMatch = roundKey === 'BRONZE';
 
               return (
                 <Card
@@ -1155,11 +1172,13 @@ export default function TournamentDetail() {
                     "overflow-hidden cursor-pointer transition-all hover:shadow-md hover:border-primary/50",
                     match.status === 'COMPLETED' ? "bg-muted/30" : "bg-card"
                   )}
-                  data-testid={`match-card-${match.id}`}
+                  data-testid={isBronzeMedalMatch ? `match-card-bronze-${match.id}` : `match-card-${match.id}`}
                 >
-                  <div className="bg-primary px-4 py-2 flex items-center justify-between gap-2">
-                    <span className="text-primary-foreground font-bold text-sm">
-                      {roundKey === 'F' ? 'Final' : `${getRoundDisplayName(roundKey)} ${matchIdx + 1}`}
+                  <div className={cn("px-4 py-2 flex items-center justify-between gap-2", isBronzeMedalMatch ? "bg-orange-800" : "bg-primary")}>
+                    <span className={cn("font-bold text-sm", isBronzeMedalMatch ? "text-white" : "text-primary-foreground")}>
+                      {isBronzeMedalMatch
+                        ? 'Bronze Medal Match'
+                        : roundKey === 'F' ? 'Final' : `${getRoundDisplayName(roundKey)} ${matchIdx + 1}`}
                     </span>
                     {match.status === 'COMPLETED' && (
                       <Badge variant="secondary" className="text-xs">Completed</Badge>
@@ -1547,6 +1566,9 @@ export default function TournamentDetail() {
                               {nextMatch.roundKey?.startsWith('TP_') && (
                                 <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-amber-500 text-amber-600 dark:text-amber-400">3rd Place</Badge>
                               )}
+                              {nextMatch.roundKey === 'BRONZE' && (
+                                <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-orange-700 text-orange-800 dark:text-orange-300">Bronze Medal</Badge>
+                              )}
                               <span className="text-xs">Next Up</span>
                             </div>
                           )}
@@ -1582,8 +1604,10 @@ export default function TournamentDetail() {
                 const playerA = getPlayer(match.playerAId);
                 const playerB = getPlayer(match.playerBId);
                 const isTPMatch = match.roundKey?.startsWith('TP_');
+                const isBronzeMedalMatch = match.roundKey === 'BRONZE';
                 const headerLabel = match.stage === 'GROUP'
                   ? `Board ${boardNum} — ${group.name}`
+                  : isBronzeMedalMatch ? `Board ${boardNum} — Bronze Medal Match`
                   : match.roundKey === 'R16' ? `Board ${boardNum} — Round of 16`
                   : match.roundKey === 'QF' ? `Board ${boardNum} — Quarter Final`
                   : match.roundKey === 'SF' ? `Board ${boardNum} — Semi Final`
@@ -1594,13 +1618,16 @@ export default function TournamentDetail() {
                   : `Board ${boardNum}`;
 
                 return (
-                  <Card key={match.id} className={cn("border-2 shadow-xl overflow-hidden", isTPMatch ? "border-amber-500" : "border-primary")} data-testid={`board-slot-live-${boardNum}`}>
-                    <CardHeader className={cn("border-b py-2.5 px-4", isTPMatch ? "bg-amber-500/10" : "bg-primary/10")}>
+                  <Card key={match.id} className={cn("border-2 shadow-xl overflow-hidden", isTPMatch ? "border-amber-500" : isBronzeMedalMatch ? "border-orange-800" : "border-primary")} data-testid={`board-slot-live-${boardNum}`}>
+                    <CardHeader className={cn("border-b py-2.5 px-4", isTPMatch ? "bg-amber-500/10" : isBronzeMedalMatch ? "bg-orange-700/10" : "bg-primary/10")}>
                       <CardTitle className="text-sm flex items-center gap-2">
                         <span className="w-2.5 h-2.5 bg-green-500 rounded-full animate-pulse" />
                         {headerLabel}
                         {isTPMatch && (
                           <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-amber-500 text-amber-600 dark:text-amber-400 ml-0.5">3rd Place</Badge>
+                        )}
+                        {isBronzeMedalMatch && (
+                          <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-orange-700 text-orange-800 dark:text-orange-300 ml-0.5">Bronze Medal</Badge>
                         )}
                         {live && (
                           <span className="text-xs text-muted-foreground ml-auto">
@@ -1611,7 +1638,7 @@ export default function TournamentDetail() {
                       {live && (
                         <div className="flex items-center justify-between mt-2">
                           <span className="truncate max-w-[38%] text-xl font-black">{live.playerAName || playerA?.name || 'TBD'}</span>
-                          <span className={cn("font-black font-mono shrink-0 px-3 text-2xl tabular-nums", isTPMatch ? "text-amber-500" : "text-primary")}>
+                          <span className={cn("font-black font-mono shrink-0 px-3 text-2xl tabular-nums", isTPMatch ? "text-amber-500" : isBronzeMedalMatch ? "text-orange-800 dark:text-orange-300" : "text-primary")}>
                             {live.legsWonA} — {live.legsWonB}
                           </span>
                           <span className="truncate max-w-[38%] text-right text-xl font-black">{live.playerBName || playerB?.name || 'TBD'}</span>
@@ -1829,6 +1856,7 @@ export default function TournamentDetail() {
                 let tpBestPriority = 0;
                 let wonFinal = false;
                 let wonTpFinal = false;
+                let bronzePlace: 3 | 4 | null = null;
                 const allPlayerMatches = matches.filter(
                   (m: any) => m.playerAId === playerId || m.playerBId === playerId
                 );
@@ -1854,15 +1882,20 @@ export default function TournamentDetail() {
                   if (m.roundKey === 'TP_F' && m.status === 'COMPLETED' && m.winnerId === playerId) {
                     wonTpFinal = true;
                   }
+                  if (settings.enableBronzeMedalMatch && m.roundKey === 'BRONZE' && m.status === 'COMPLETED') {
+                    bronzePlace = m.winnerId === playerId ? 3 : 4;
+                  }
                 }
                 if (bestRound === 'group' && tpBestPriority > 0) {
-                  return { bestRound: tpBestRound, wonFinal: wonTpFinal };
+                  return { bestRound: tpBestRound, wonFinal: wonTpFinal, bronzePlace };
                 }
-                return { bestRound, wonFinal };
+                return { bestRound, wonFinal, bronzePlace };
               };
 
-              const getPositionLabel = (bestRound: string, wonFinal: boolean) => {
+              const getPositionLabel = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                 if (bestRound === 'F') return wonFinal ? 'Champion' : 'Runner-Up';
+                if (bronzePlace === 3) return '3rd Place (Bronze Medal)';
+                if (bronzePlace === 4) return '4th Place';
                 if (bestRound === 'SF') return 'Semi-Finalist';
                 if (bestRound === 'QF') return 'Quarter-Finalist';
                 if (bestRound === 'R16') return 'R16';
@@ -1873,9 +1906,11 @@ export default function TournamentDetail() {
                 return 'Group Stage';
               };
 
-              const getPositionBadgeColor = (bestRound: string, wonFinal: boolean) => {
+              const getPositionBadgeColor = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                 if (bestRound === 'F' && wonFinal) return 'bg-yellow-500/20 text-yellow-700 dark:text-yellow-400 border-yellow-500/30';
                 if (bestRound === 'F') return 'bg-gray-200/50 text-gray-700 dark:bg-gray-700/50 dark:text-gray-300 border-gray-400/30';
+                if (bronzePlace === 3) return 'bg-orange-800 text-white border-orange-900';
+                if (bronzePlace === 4) return 'bg-orange-100 text-orange-900 dark:bg-orange-950/60 dark:text-orange-200 border-orange-300 dark:border-orange-800';
                 if (bestRound === 'SF') return 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400 border-orange-400/30';
                 if (bestRound === 'QF') return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border-blue-400/30';
                 if (bestRound === 'R16') return 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 border-purple-400/30';
@@ -1887,9 +1922,11 @@ export default function TournamentDetail() {
                 return 'bg-muted text-muted-foreground border-border';
               };
 
-              const getPoints = (bestRound: string, wonFinal: boolean) => {
+              const getPoints = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                 if (bestRound === 'F' && wonFinal) return 40;
                 if (bestRound === 'F') return 30;
+                if (bronzePlace === 3) return 25;
+                if (bronzePlace === 4) return 20;
                 if (bestRound === 'SF') return 20;
                 if (bestRound === 'QF') return 10;
                 if (bestRound === 'R16') return 8;
@@ -1904,7 +1941,7 @@ export default function TournamentDetail() {
               const getTotalLegsWon = (playerId: number) => {
                 let total = 0;
                 for (const m of matches) {
-                  if (m.status !== 'COMPLETED') continue;
+                  if (m.status !== 'COMPLETED' || m.roundKey === 'BRONZE') continue;
                   if (m.playerAId === playerId) total += (m.scoreA || 0);
                   if (m.playerBId === playerId) total += (m.scoreB || 0);
                 }
@@ -1912,13 +1949,15 @@ export default function TournamentDetail() {
               };
 
               const playerResults = players.map((p: Player) => {
-                const { bestRound, wonFinal } = getPlayerBestRound(p.id);
+                const { bestRound, wonFinal, bronzePlace } = getPlayerBestRound(p.id);
                 return {
                   ...p,
                   bestRound,
                   wonFinal,
-                  positionLabel: getPositionLabel(bestRound, wonFinal),
-                  points: getPoints(bestRound, wonFinal),
+                  bronzePlace,
+                  positionLabel: getPositionLabel(bestRound, wonFinal, bronzePlace),
+                  positionBadgeColor: getPositionBadgeColor(bestRound, wonFinal, bronzePlace),
+                  points: getPoints(bestRound, wonFinal, bronzePlace),
                   legsWon: getTotalLegsWon(p.id),
                 };
               }).sort((a: any, b: any) => b.points - a.points || b.legsWon - a.legsWon);
@@ -2172,7 +2211,7 @@ export default function TournamentDetail() {
                                 </TableCell>
                               )}
                               <TableCell className="text-center px-1 py-3">
-                                <span className={cn("inline-flex items-center px-3 py-1 rounded-full text-xs font-bold border whitespace-nowrap", getPositionBadgeColor(player.bestRound, player.wonFinal))}>
+                                <span className={cn("inline-flex items-center px-3 py-1 rounded-full text-xs font-bold border whitespace-nowrap", player.positionBadgeColor)}>
                                   {player.positionLabel === 'Group Stage' ? 'Group' : player.positionLabel}
                                 </span>
                               </TableCell>
@@ -2906,7 +2945,7 @@ function BoardSessionsDialog({ open, onOpenChange, tournament, groups, matches, 
         </DialogHeader>
 
         {groups.length === 0 ? (() => {
-          const koRoundLabels: Record<string, string> = { QF: 'Quarter Final', SF: 'Semi Final', F: 'Final', GF: 'Grand Final', R64: 'R64', R32: 'R32', R16: 'R16' };
+          const koRoundLabels: Record<string, string> = { QF: 'Quarter Final', SF: 'Semi Final', BRONZE: 'Bronze Medal Match', F: 'Final', GF: 'Grand Final', R64: 'R64', R32: 'R32', R16: 'R16' };
           const knockoutMatches = [...matches].filter((m: any) => !m.groupId).sort((a: any, b: any) => a.order - b.order);
           const roundOrder: string[] = [];
           knockoutMatches.forEach((m: any) => { if (!roundOrder.includes(m.roundKey)) roundOrder.push(m.roundKey); });

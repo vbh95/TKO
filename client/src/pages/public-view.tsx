@@ -764,12 +764,19 @@ export default function PublicView() {
     'Semi Finals': 2,
     'Semi-Final': 2,
     'F': 3,
-    'Final': 3,
-    'GF': 4,
-    'Grand Final': 4,
+    'Bronze Medal Match': 3,
+    'Final': 4,
+    'GF': 5,
+    'Grand Final': 5,
   };
 
-  const roundDisplayNames: Record<string, string> = { QF: 'Quarter-Final', SF: 'Semi-Final', F: 'Final', GF: 'Grand Final' };
+  const roundDisplayNames: Record<string, string> = {
+    QF: 'Quarter-Final',
+    SF: 'Semi-Final',
+    BRONZE: 'Bronze Medal Match',
+    F: 'Final',
+    GF: 'Grand Final',
+  };
   const tpRoundDisplayNames: Record<string, string> = { TP_QF: 'Quarter-Final', TP_SF: 'Semi-Final', TP_F: 'Final' };
   const tpRoundSortOrder: Record<string, number> = { 'Quarter-Final': 1, 'Semi-Final': 2, 'Final': 3 };
 
@@ -865,7 +872,13 @@ export default function PublicView() {
     });
 
   const getRoundDisplayName = (rk: string) => {
-    const names: Record<string, string> = { QF: 'Quarter Final', SF: 'Semi Final', F: 'Final', GF: 'Grand Final' };
+    const names: Record<string, string> = {
+      QF: 'Quarter Final',
+      SF: 'Semi Final',
+      BRONZE: 'Bronze Medal Match',
+      F: 'Final',
+      GF: 'Grand Final',
+    };
     return names[rk] || rk;
   };
 
@@ -918,7 +931,7 @@ export default function PublicView() {
       return cards;
     };
 
-    const koOrder: Record<string, number> = { QF: 1, SF: 2, F: 3, GF: 4 };
+    const koOrder: Record<string, number> = { QF: 1, SF: 2, BRONZE: 3, F: 4, GF: 5 };
     const tpKoOrder: Record<string, number> = { TP_QF: 1, TP_SF: 2, TP_F: 3 };
     const tpRoundNames: Record<string, string> = { TP_QF: 'Quarter Final', TP_SF: 'Semi Final', TP_F: 'Final' };
 
@@ -1121,12 +1134,19 @@ export default function PublicView() {
                   const ls = liveScorings.get(match.id);
                   const isGroupMatch = !!match.groupId;
                   const isTpMatch = match.roundKey?.startsWith('TP_');
-                  const contextLabel = isGroupMatch ? 'Group Stage' : isTpMatch ? '3rd Place' : 'Main Bracket';
+                  const isBronzeMatch = match.roundKey === 'BRONZE';
+                  const contextLabel = isGroupMatch
+                    ? 'Group Stage'
+                    : isTpMatch
+                      ? '3rd Place'
+                      : isBronzeMatch ? 'Bronze Medal Match' : 'Main Bracket';
                   const contextColor = isGroupMatch
                     ? 'bg-muted text-muted-foreground border-border'
                     : isTpMatch
                       ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-400/40'
-                      : 'bg-primary/10 text-primary border-primary/30';
+                      : isBronzeMatch
+                        ? 'bg-orange-700/10 text-orange-800 dark:text-orange-300 border-orange-700/40'
+                        : 'bg-primary/10 text-primary border-primary/30';
                   const playerA = getPlayer(match.playerAId);
                   const playerB = getPlayer(match.playerBId);
                   const headerLabel = (
@@ -1371,6 +1391,7 @@ export default function PublicView() {
                   let bestRound = 'group';
                   let bestPriority = 0;
                   let wonFinal = false;
+                  let bronzePlace: 3 | 4 | null = null;
                   const playerMatches = matches.filter((m: any) => m.playerAId === playerId || m.playerBId === playerId);
                   for (const m of playerMatches) {
                     if (m.stage === 'KNOCKOUT' && !m.roundKey?.startsWith('TP_')) {
@@ -1378,12 +1399,18 @@ export default function PublicView() {
                       if (p > bestPriority) { bestPriority = p; bestRound = m.roundKey; }
                     }
                     if (m.roundKey === 'F' && m.status === 'COMPLETED' && m.winnerId === playerId) wonFinal = true;
+                    if ((tournament.settings as any)?.enableBronzeMedalMatch &&
+                        m.roundKey === 'BRONZE' && m.status === 'COMPLETED') {
+                      bronzePlace = m.winnerId === playerId ? 3 : 4;
+                    }
                   }
-                  return { bestRound, wonFinal };
+                  return { bestRound, wonFinal, bronzePlace };
                 };
 
-                const getLabel = (bestRound: string, wonFinal: boolean) => {
+                const getLabel = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                   if (bestRound === 'F') return wonFinal ? 'Champion' : 'Runner-Up';
+                  if (bronzePlace === 3) return '3rd Place (Bronze Medal)';
+                  if (bronzePlace === 4) return '4th Place';
                   if (bestRound === 'SF') return 'Semi-Finalist';
                   if (bestRound === 'QF') return 'Quarter-Finalist';
                   if (bestRound === 'R16') return 'R16';
@@ -1391,9 +1418,11 @@ export default function PublicView() {
                   return 'Group Stage';
                 };
 
-                const getBadgeColor = (bestRound: string, wonFinal: boolean) => {
+                const getBadgeColor = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                   if (bestRound === 'F' && wonFinal) return 'bg-yellow-500/20 text-yellow-700 dark:text-yellow-400 border-yellow-500/30';
                   if (bestRound === 'F') return 'bg-gray-200/50 text-gray-700 dark:bg-gray-700/50 dark:text-gray-300 border-gray-400/30';
+                  if (bronzePlace === 3) return 'bg-orange-800 text-white border-orange-900';
+                  if (bronzePlace === 4) return 'bg-orange-100 text-orange-900 dark:bg-orange-950/60 dark:text-orange-200 border-orange-300 dark:border-orange-800';
                   if (bestRound === 'SF') return 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400 border-orange-400/30';
                   if (bestRound === 'QF') return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border-blue-400/30';
                   if (bestRound === 'R16') return 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 border-purple-400/30';
@@ -1401,9 +1430,11 @@ export default function PublicView() {
                   return 'bg-muted text-muted-foreground border-border';
                 };
 
-                const getPoints = (bestRound: string, wonFinal: boolean) => {
+                const getPoints = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                   if (bestRound === 'F' && wonFinal) return 40;
                   if (bestRound === 'F') return 30;
+                  if (bronzePlace === 3) return 25;
+                  if (bronzePlace === 4) return 20;
                   if (bestRound === 'SF') return 20;
                   if (bestRound === 'QF') return 10;
                   if (bestRound === 'R16') return 8;
@@ -1414,7 +1445,7 @@ export default function PublicView() {
                 const getTotalLegsWon = (playerId: number) => {
                   let total = 0;
                   for (const m of matches) {
-                    if (m.status !== 'COMPLETED' || m.roundKey?.startsWith('TP_')) continue;
+                    if (m.status !== 'COMPLETED' || m.roundKey?.startsWith('TP_') || m.roundKey === 'BRONZE') continue;
                     if (m.playerAId === playerId) total += (m.scoreA || 0);
                     if (m.playerBId === playerId) total += (m.scoreB || 0);
                   }
@@ -1422,13 +1453,15 @@ export default function PublicView() {
                 };
 
                 const leaderboard = players.map((p: any) => {
-                  const { bestRound, wonFinal } = getPlayerBestRound(p.id);
+                  const { bestRound, wonFinal, bronzePlace } = getPlayerBestRound(p.id);
                   return {
                     ...p,
                     bestRound,
                     wonFinal,
-                    label: getLabel(bestRound, wonFinal),
-                    points: getPoints(bestRound, wonFinal),
+                    bronzePlace,
+                    label: getLabel(bestRound, wonFinal, bronzePlace),
+                    badgeColor: getBadgeColor(bestRound, wonFinal, bronzePlace),
+                    points: getPoints(bestRound, wonFinal, bronzePlace),
                     legsWon: getTotalLegsWon(p.id),
                   };
                 }).sort((a: any, b: any) => b.points - a.points || b.legsWon - a.legsWon);
@@ -1460,7 +1493,7 @@ export default function PublicView() {
                               </TableCell>
                               <TableCell className="px-3 py-3 font-semibold text-sm">{player.name}</TableCell>
                               <TableCell className="text-center px-2 py-3">
-                                <span className={cn("inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border whitespace-nowrap", getBadgeColor(player.bestRound, player.wonFinal))}>
+                                <span className={cn("inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border whitespace-nowrap", player.badgeColor)}>
                                   {player.label === 'Group Stage' ? 'Group' : player.label}
                                 </span>
                               </TableCell>

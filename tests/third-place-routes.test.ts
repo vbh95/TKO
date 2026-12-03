@@ -41,6 +41,7 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
   const maintenance = { scans: 0 };
   const rows: Record<string, any[]> = {
     tournaments: [], players: [], groups: [], memberships: [], matches: [],
+    leagues: [], leagueManualResults: [],
   };
   const copy = (value: any) => structuredClone(value);
   const insert = (table: string, value: any) => {
@@ -70,6 +71,14 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
     getTournament: async (id: number) => copy(rows.tournaments.find(item => item.id === id)),
     getTournamentByShareToken: async (shareToken: string) =>
       copy(rows.tournaments.find(item => item.shareToken === shareToken)),
+    getLeague: async (id: number) => copy(rows.leagues.find(item => item.id === id)),
+    getLeagueByShareToken: async (shareToken: string) =>
+      copy(rows.leagues.find(item => item.shareToken === shareToken)),
+    getTournamentsByLeagueId: async (id: number) =>
+      copy(rows.tournaments.filter(item => item.leagueId === id)),
+    getLeagueManualResults: async (id: number) =>
+      copy(rows.leagueManualResults.filter(item => item.leagueId === id)),
+    getMatchNotesByMatchIds: async () => [],
     getMatch: async (id: number) => copy(rows.matches.find(item => item.id === id)),
     getMatchesByTournamentId: async (id: number) => copy(rows.matches.filter(item => item.tournamentId === id)),
     getGroupsByTournamentId: async (id: number) => copy(rows.groups.filter(item => item.tournamentId === id)),
@@ -109,7 +118,7 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
       status(code: number) { this.code = code; return this; },
       json(data: any) { this.data = data; return this; },
     };
-    await handler({ body, params, user: { id: 1 }, boardSession }, res);
+    await handler({ body, params, user: { id: 1 }, boardSession, isAuthenticated: () => true }, res);
     assert.ok(allowError || res.code < 400, `${path}: ${res.code} ${JSON.stringify(res.data)}`);
     return res.data;
   };
@@ -452,6 +461,407 @@ test("standalone knockout and double-elimination stages honor manual board assig
     assert.ok(doubleBoard4.matches.some(match => match.stage === stage && match.boardNumber === 4),
       `${stage} is delivered to its manually assigned board`);
   }
+});
+
+for (const boardRotation of [false, true]) {
+  test(`bronze medal match progresses before the main final with board rotation ${boardRotation ? "on" : "off"}`, async () => {
+    const { rows, request, events } = await harness();
+    await request("post", api.tournaments.create.path, {
+      name: "Bronze medal progression",
+      type: "MULTI_STAGE",
+      randomize: false,
+      playerNames: Array.from({ length: 8 }, (_, index) => `Player ${index + 1}`),
+      settings: {
+        groupCount: 2,
+        seeded: true,
+        groupScheduleMode: boardRotation ? "board_rotation" : "standard",
+        numberOfBoards: boardRotation ? 1 : undefined,
+        enableBronzeMedalMatch: true,
+        bronzeMedalBestOf: 1,
+        enableThirdPlaceBracket: true,
+        knockoutBestOfByRound: { semiFinal: 1, final: 1 },
+        thirdPlaceBestOfByRound: { final: 1 },
+      },
+    });
+
+    for (const match of rows.matches.filter(item => item.stage === "GROUP")) {
+      const aWins = match.playerAId < match.playerBId;
+      await request("put", api.matches.update.path, {
+        scoreA: aWins ? 2 : 0,
+        scoreB: aWins ? 0 : 2,
+      }, { id: `${match.id}` });
+    }
+
+    const semis = rows.matches
+      .filter(match => match.roundKey === "SF")
+      .sort((a, b) => a.order - b.order);
+    const final = rows.matches.find(match => match.roundKey === "F");
+    const bronze = rows.matches.find(match => match.roundKey === "BRONZE");
+    const consolationFinal = rows.matches.find(match => match.roundKey === "TP_F");
+    assert.equal(semis.length, 2);
+    assert.ok(final && bronze && consolationFinal);
+    assert.ok(bronze.order < final.order, "the bronze match is queued before the main final");
+    assert.equal(bronze.bestOf, 1, "the bronze match uses its independent Best of setting");
+    assert.equal(bronze.stage, "KNOCKOUT", "the bronze match belongs to the main knockout");
+    assert.equal(bronze.boardNumber, 1, "the bronze match is automatically scheduled on Board 1");
+    assert.equal(consolationFinal.stage, "KNOCKOUT");
+    assert.ok(consolationFinal.roundKey.startsWith("TP_"), "the consolation final keeps a distinct identity");
+
+    const boardSession = (boardNumber: number) => ({ tournamentId: 1, boardNumber });
+    const start = (match: any, boardNumber: number, allowError = false) =>
+      request("post", "/api/scorer/matches/:matchId/start", {},
+        { matchId: `${match.id}` }, boardSession(boardNumber), allowError);
+    const finish = (match: any, boardNumber: number) =>
+      request("put", "/api/scorer/matches/:matchId", {
+        scoreA: 1, scoreB: 0,
+      }, { matchId: `${match.id}` }, boardSession(boardNumber));
+
+    assert.match(
+      (await start(bronze, bronze.boardNumber || 1, true)).message,
+      /Both players/,
+      "the bronze match cannot start before its semifinal losers are known",
+    );
+
+    for (const semi of semis) {
+      const boardNumber = semi.boardNumber || 1;
+      await start(semi, boardNumber);
+      await finish(semi, boardNumber);
+    }
+
+    const expectedBronzePlayers = [
+      semis[0].playerAId === semis[0].winnerId ? semis[0].playerBId : semis[0].playerAId,
+      semis[1].playerAId === semis[1].winnerId ? semis[1].playerBId : semis[1].playerAId,
+    ];
+    assert.deepEqual([bronze.playerAId, bronze.playerBId], expectedBronzePlayers);
+    assert.deepEqual([final.playerAId, final.playerBId], semis.map(match => match.winnerId));
+    assert.ok(events.some(event => event.type === "match" &&
+      event.args[2]?.id === bronze.id &&
+      event.args[2]?.playerAId === expectedBronzePlayers[0] &&
+      event.args[2]?.playerBId === expectedBronzePlayers[1]),
+    "both connected views receive the confirmed bronze participants");
+    assert.equal(bronze.status, "PENDING", "assignment never starts the bronze match automatically");
+
+    // Existing tournaments can have the saved final board but no persisted
+    // Bronze board. The tablet feed must infer its default without writing it.
+    bronze.boardNumber = null;
+    const finalBoard = final.boardNumber || 1;
+    assert.equal(final.boardNumber, 1, "the saved Main Final assignment is still on Board 1");
+    const board1AfterSemis = await request(
+      "get",
+      "/api/scorer/board-data",
+      {},
+      {},
+      boardSession(1),
+    );
+    const board1Queue = board1AfterSemis.matches
+      .filter((match: any) => match.status === "PENDING" && match.playerAId && match.playerBId && match.boardNumber === 1)
+      .sort((a: any, b: any) => a.order - b.order);
+    assert.equal(board1Queue[0]?.roundKey, "BRONZE",
+      "Board 1's next assigned match is Bronze, ahead of the Main Final");
+    assert.equal(board1Queue[0]?.boardNumber, 1,
+      "the tablet feed infers Bronze's default board for older tournaments");
+    assert.equal(bronze.boardNumber, null,
+      "inferring the board does not modify the saved tournament record");
+    assert.equal(board1AfterSemis.matches.some((match: any) => match.id === final.id), false,
+      "the pending Main Final is withheld from the scorer tablet");
+
+    const finalAssignment = await request(
+      "patch",
+      "/api/tournaments/:id/matches/:matchId/board",
+      { boardNumber: finalBoard },
+      { id: "1", matchId: `${final.id}` },
+      undefined,
+      true,
+    );
+    assert.equal(finalAssignment.message, "Complete the Bronze Medal Match before assigning the Main Final");
+    assert.equal((await start(final, finalBoard, true)).message,
+      "Complete the Bronze Medal Match before starting the Main Final");
+    const adminFinalAttempt = await request(
+      "put",
+      api.matches.update.path,
+      { scoreA: 1, scoreB: 0 },
+      { id: `${final.id}` },
+      undefined,
+      true,
+    );
+    assert.match(adminFinalAttempt.message, /Bronze Medal Match/,
+      "direct admin scoring cannot bypass the required match order");
+    assert.equal(final.status, "PENDING");
+
+    if (!boardRotation) {
+      const manuallyAssignedBronze = await request(
+        "patch",
+        "/api/tournaments/:id/matches/:matchId/board",
+        { boardNumber: 2 },
+        { id: "1", matchId: `${bronze.id}` },
+      );
+      assert.equal(manuallyAssignedBronze.boardNumber, 2, "manual assignment uses normal board controls");
+      assert.ok(events.some(event => event.type === "board" && event.args[1] === 2),
+        "board reassignment notifies the selected tablet immediately");
+      const board2Data = await request(
+        "get",
+        "/api/scorer/board-data",
+        {},
+        {},
+        boardSession(2),
+      );
+      assert.ok(board2Data.matches.some(match => match.id === bronze.id),
+        "a manual Bronze assignment appears on the selected tablet");
+      await request(
+        "patch",
+        "/api/tournaments/:id/matches/:matchId/board",
+        { boardNumber: 1 },
+        { id: "1", matchId: `${bronze.id}` },
+      );
+    }
+
+    const bronzeBoard = 1;
+    const bronzeBoardData = await request(
+      "get",
+      "/api/scorer/board-data",
+      {},
+      {},
+      boardSession(bronzeBoard),
+    );
+    assert.ok(bronzeBoardData.matches.some(match => match.id === bronze.id),
+      "tablet refresh recovers the manual bronze assignment");
+    const eventsBeforeBronzeFinish = events.length;
+    await start(bronze, bronzeBoard);
+    await finish(bronze, bronzeBoard);
+    const board1AfterBronze = await request(
+      "get",
+      "/api/scorer/board-data",
+      {},
+      {},
+      boardSession(1),
+    );
+    const board1NextAfterBronze = board1AfterBronze.matches
+      .filter((match: any) => match.status === "PENDING" && match.playerAId && match.playerBId && match.boardNumber === 1)
+      .sort((a: any, b: any) => a.order - b.order)[0];
+    assert.equal(board1NextAfterBronze?.roundKey, "F",
+      "the Main Final appears on Board 1 after Bronze completes");
+    assert.ok(events.slice(eventsBeforeBronzeFinish).some(event => event.type === "board" && event.args[1] === 1),
+      "Board 1 is notified when the Main Final becomes available");
+
+    await request("put", api.matches.update.path, {
+      scoreA: 1, scoreB: 0,
+    }, { id: `${consolationFinal.id}` });
+    assert.equal(consolationFinal.winnerId, consolationFinal.playerAId,
+      "the consolation winner remains separate from the bronze winner");
+
+    await start(final, finalBoard);
+    await finish(final, finalBoard);
+    assert.equal(rows.tournaments[0].status, "COMPLETED");
+    assert.equal(bronze.winnerId, expectedBronzePlayers[0]);
+    const bronzeLoser = expectedBronzePlayers.find(playerId => playerId !== bronze.winnerId);
+    assert.ok(bronzeLoser, "the bronze match identifies a distinct fourth-place player");
+    assert.notEqual(bronzeLoser, bronze.winnerId);
+  });
+}
+
+for (const groupCount of [2, 3, 4, 5, 6, 7, 8]) {
+  for (const boardRotation of [false, true]) {
+    test(`bronze match generation supports ${groupCount} groups, rotation ${boardRotation ? "on" : "off"}`, async () => {
+      const { rows, request } = await harness();
+      await request("post", api.tournaments.create.path, {
+        name: "Bronze match generation matrix",
+        type: "MULTI_STAGE",
+        randomize: false,
+        playerNames: Array.from({ length: groupCount * 4 }, (_, index) => `Player ${index + 1}`),
+        settings: {
+          groupCount,
+          seeded: true,
+          groupScheduleMode: boardRotation ? "board_rotation" : "standard",
+          numberOfBoards: boardRotation && groupCount % 2 === 0 ? groupCount / 2 : undefined,
+          enableBronzeMedalMatch: true,
+          bronzeMedalBestOf: 9,
+          enableThirdPlaceBracket: false,
+        },
+      });
+
+      const bronzeMatches = rows.matches.filter(match => match.roundKey === "BRONZE");
+      const mainFinals = rows.matches.filter(match => match.roundKey === "F");
+      assert.equal(bronzeMatches.length, 1);
+      assert.equal(mainFinals.length, 1);
+      assert.equal(bronzeMatches[0].bestOf, 9);
+      assert.equal(bronzeMatches[0].stage, "KNOCKOUT");
+      assert.ok(bronzeMatches[0].order < mainFinals[0].order);
+      assert.equal(rows.matches.some(match => match.roundKey.startsWith("TP_")), false,
+        "the bronze match does not create a consolation bracket");
+    });
+  }
+}
+
+test("private and public league standings recalculate bronze placement points", async () => {
+  const { rows, request } = await harness({ skipStartupBackfill: true });
+  rows.leagues.push({
+    id: 1,
+    userId: 1,
+    name: "Bronze points league",
+    shareToken: "bronze-points-share",
+    promotionCount: 0,
+    relegationCount: 0,
+  });
+  const tournament = {
+    id: 1,
+    leagueId: 1,
+    name: "Bronze points event",
+    status: "COMPLETED",
+    settings: { enableBronzeMedalMatch: true },
+  };
+  rows.tournaments.push(tournament);
+
+  const players = [
+    "Final winner", "Bronze loser", "Final runner-up", "Bronze winner",
+    "R16 loser", "QF winner", "QF loser", "Group player A", "Group player B",
+  ].map((name, index) => ({
+    id: index + 1,
+    tournamentId: 1,
+    name,
+  }));
+  rows.players.push(...players);
+
+  const addMatch = (
+    roundKey: string,
+    playerAId: number,
+    playerBId: number,
+    winnerId: number,
+    stage = "KNOCKOUT",
+  ) => {
+    const playerA = players.find(player => player.id === playerAId)!;
+    const playerB = players.find(player => player.id === playerBId)!;
+    rows.matches.push({
+      id: rows.matches.length + 1,
+      tournamentId: 1,
+      stage,
+      roundKey,
+      status: "COMPLETED",
+      playerAId,
+      playerBId,
+      playerA,
+      playerB,
+      winnerId,
+      scoreA: winnerId === playerAId ? 3 : 1,
+      scoreB: winnerId === playerBId ? 3 : 1,
+    });
+  };
+
+  addMatch("SF", 1, 2, 1);
+  addMatch("SF", 3, 4, 3);
+  addMatch("BRONZE", 2, 4, 4);
+  addMatch("F", 1, 3, 1);
+  addMatch("R16", 5, 6, 6);
+  addMatch("QF", 6, 7, 7);
+  addMatch("group", 8, 9, 8, "GROUP");
+
+  const getStandings = async () => {
+    const [privateData, publicData] = await Promise.all([
+      request("get", "/api/leagues/:id/standings", {}, { id: "1" }),
+      request("get", "/api/public/league/:shareToken", {}, { shareToken: "bronze-points-share" }),
+    ]);
+    const points = (standings: any[]) => Object.fromEntries(
+      standings.map(row => [row.name, row.points]),
+    );
+    assert.deepEqual(points(publicData.standings), points(privateData.standings),
+      "the shared and private league tables use the same points");
+    return points(privateData.standings);
+  };
+
+  assert.deepEqual(await getStandings(), {
+    "Final winner": 40,
+    "Bronze loser": 20,
+    "Final runner-up": 30,
+    "Bronze winner": 25,
+    "R16 loser": 8,
+    "QF winner": 10,
+    "QF loser": 10,
+    "Group player A": 5,
+    "Group player B": 5,
+  });
+
+  const bronzeMatch = rows.matches.find(match => match.roundKey === "BRONZE")!;
+  bronzeMatch.winnerId = 2;
+  assert.deepEqual(await getStandings(), {
+    "Final winner": 40,
+    "Bronze loser": 25,
+    "Final runner-up": 30,
+    "Bronze winner": 20,
+    "R16 loser": 8,
+    "QF winner": 10,
+    "QF loser": 10,
+    "Group player A": 5,
+    "Group player B": 5,
+  }, "correcting Bronze immediately swaps only the third- and fourth-place totals");
+
+  bronzeMatch.status = "PENDING";
+  bronzeMatch.winnerId = null;
+  const resetPoints = await getStandings();
+  assert.equal(resetPoints["Bronze loser"], 20);
+  assert.equal(resetPoints["Bronze winner"], 20,
+    "resetting Bronze restores both semifinalists to the unfinalized 20-point total");
+
+  tournament.settings.enableBronzeMedalMatch = false;
+  const disabledPoints = await getStandings();
+  assert.equal(disabledPoints["Bronze loser"], 20);
+  assert.equal(disabledPoints["Bronze winner"], 20,
+    "Bronze results do not change the normal semifinal points when the setting is disabled");
+  assert.equal(disabledPoints["R16 loser"], 5,
+    "legacy tournaments without Bronze retain their previous R16 league total");
+});
+
+test("standalone knockout can enable bronze without changing the disabled default", async () => {
+  const disabled = await harness();
+  await disabled.request("post", api.tournaments.create.path, {
+    name: "No bronze by default",
+    type: "KNOCKOUT",
+    randomize: false,
+    playerNames: ["A", "B", "C", "D"],
+    settings: { numBoards: 2 },
+  });
+  assert.equal(disabled.rows.matches.some(match => match.roundKey === "BRONZE"), false);
+
+  const enabled = await harness();
+  await enabled.request("post", api.tournaments.create.path, {
+    name: "Standalone bronze match",
+    type: "KNOCKOUT",
+    randomize: false,
+    playerNames: ["A", "B", "C", "D"],
+    settings: { numBoards: 2, enableBronzeMedalMatch: true, bronzeMedalBestOf: 3 },
+  });
+  const semis = enabled.rows.matches.filter(match => match.roundKey === "SF").sort((a, b) => a.order - b.order);
+  const bronze = enabled.rows.matches.find(match => match.roundKey === "BRONZE");
+  const final = enabled.rows.matches.find(match => match.roundKey === "F");
+  assert.equal(semis.length, 2);
+  assert.ok(bronze && final);
+  assert.equal(bronze.bestOf, 3);
+  assert.ok(bronze.order < final.order);
+
+  const session = (boardNumber: number) => ({ tournamentId: 1, boardNumber });
+  const start = (match: any, boardNumber: number, allowError = false) =>
+    enabled.request("post", "/api/scorer/matches/:matchId/start", {},
+      { matchId: `${match.id}` }, session(boardNumber), allowError);
+  const finish = (match: any, boardNumber: number) =>
+    enabled.request("put", "/api/scorer/matches/:matchId", {
+      scoreA: Math.ceil(match.bestOf / 2), scoreB: 0,
+    }, { matchId: `${match.id}` }, session(boardNumber));
+
+  for (const [index, semi] of semis.entries()) {
+    const boardNumber = semi.boardNumber || index + 1;
+    await start(semi, boardNumber);
+    await finish(semi, boardNumber);
+  }
+
+  assert.deepEqual([bronze.playerAId, bronze.playerBId], semis.map(match =>
+    match.playerAId === match.winnerId ? match.playerBId : match.playerAId,
+  ));
+  assert.deepEqual([final.playerAId, final.playerBId], semis.map(match => match.winnerId));
+  assert.match((await start(final, final.boardNumber || 1, true)).message, /Bronze Medal Match/);
+
+  await start(bronze, bronze.boardNumber || 1);
+  await finish(bronze, bronze.boardNumber || 1);
+  await start(final, final.boardNumber || 1);
+  await finish(final, final.boardNumber || 1);
+  assert.equal(enabled.rows.tournaments[0].status, "COMPLETED");
 });
 
 test("board reassignment cannot move a live match or send another match to its occupied board", async () => {

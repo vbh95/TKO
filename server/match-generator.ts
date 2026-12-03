@@ -5,6 +5,7 @@ import {
   getThirdPlaceBoardNumber,
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
+import { BRONZE_MEDAL_ROUND_KEY } from "./bronze-medal-match";
 
 function groupLabel(index: number): string {
   return `Group ${String.fromCharCode(65 + index)}`;
@@ -293,6 +294,28 @@ export async function generateKnockoutMatches(
     const roundKey = getRoundKey(totalSlots, round);
     const bestOf = getBestOfForRound(roundKey, settings);
 
+    if (
+      roundKey === "F" &&
+      settings.enableBronzeMedalMatch &&
+      players.length >= 4 &&
+      totalRounds >= 2
+    ) {
+      await storage.createMatch({
+        tournamentId,
+        stage: "KNOCKOUT",
+        roundKey: BRONZE_MEDAL_ROUND_KEY,
+        groupId: null,
+        playerAId: null,
+        playerBId: null,
+        scoreA: 0,
+        scoreB: 0,
+        bestOf: settings.bronzeMedalBestOf || getBestOfForRound("SF", settings),
+        status: "PENDING",
+        winnerId: null,
+        order: matchOrder++,
+      });
+    }
+
     const currentPlayers = round === 0 ? bracketPlayers : new Array(Math.pow(2, Math.log2(totalSlots) - round)).fill(null);
     const matchCount = currentPlayers.length / 2;
 
@@ -339,6 +362,7 @@ export async function generateKnockoutMatches(
       });
     }
   }
+
 }
 
 export async function generateDoubleEliminationMatches(
@@ -508,6 +532,28 @@ export async function generateMultiStageMatches(
     const matchCount = totalSlots / Math.pow(2, round + 1);
     const roundKey = getRoundKey(totalSlots, round);
     const bestOf = getBestOfForRound(roundKey, settings);
+
+    if (
+      roundKey === "F" &&
+      settings.enableBronzeMedalMatch &&
+      knockoutPlayers >= 4 &&
+      knockoutRounds >= 2
+    ) {
+      await storage.createMatch({
+        tournamentId,
+        stage: "KNOCKOUT",
+        roundKey: BRONZE_MEDAL_ROUND_KEY,
+        groupId: null,
+        playerAId: null,
+        playerBId: null,
+        scoreA: 0,
+        scoreB: 0,
+        bestOf: settings.bronzeMedalBestOf || getBestOfForRound("SF", settings),
+        status: "PENDING",
+        winnerId: null,
+        order: matchOrder++,
+      });
+    }
 
     for (let m = 0; m < matchCount; m++) {
       await storage.createMatch({

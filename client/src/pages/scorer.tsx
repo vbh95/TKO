@@ -1268,6 +1268,7 @@ export default function ScorerPage() {
     if (rk === 'TP_F') return '3rd Place Final';
     if (rk === 'TP_SF') return '3rd Place SF';
     if (rk === 'TP_QF') return '3rd Place QF';
+    if (rk === 'BRONZE') return 'Bronze Medal Match';
     if (rk === 'F') return 'Final';
     if (rk === 'SF') return 'Semi-Final';
     if (rk === 'QF') return 'Quarter-Final';
