@@ -58,6 +58,8 @@ export default function CreateTournament() {
     const [tpQfBestOf, setTpQfBestOf] = useState(3);
     const [tpSfBestOf, setTpSfBestOf] = useState(5);
     const [tpFBestOf, setTpFBestOf] = useState(7);
+    const [enableBronzeMedalMatch, setEnableBronzeMedalMatch] = useState(false);
+    const [bronzeMedalBestOf, setBronzeMedalBestOf] = useState(7);
 
     const koPlayerCount = (() => {
       if (type === "MULTI_STAGE") return groupCount * 2;
@@ -67,9 +69,19 @@ export default function CreateTournament() {
     })();
     const koNextPow2 = (n: number) => { let p = 1; while (p < n) p *= 2; return p; };
     const koTotalSlots = koNextPow2(Math.max(koPlayerCount, 2));
+    const setupPlayerCount = isLegacy
+      ? legacyPlayerCount
+      : isBulkMode
+        ? bulkInput.split('\n').filter(player => player.trim() !== '').length
+        : players.filter(player => player.trim() !== '').length;
     const showR16 = (type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 16;
     const showQF = type === "DOUBLE_ELIMINATION" || ((type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 8);
     const showSF = type === "DOUBLE_ELIMINATION" || ((type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 4);
+    const showBronzeMedalMatch =
+      (type === "KNOCKOUT" || type === "MULTI_STAGE") &&
+      koPlayerCount >= 4 &&
+      (type !== "MULTI_STAGE" || setupPlayerCount >= groupCount * 2) &&
+      showSF;
     const showTpQF = groupCount >= 5;
     const showTpSF = groupCount >= 3;
 
@@ -202,6 +214,10 @@ export default function CreateTournament() {
             ...(showTpSF ? { semiFinal: tpSfBestOf } : {}),
             final: tpFBestOf,
           } : undefined,
+          enableBronzeMedalMatch: showBronzeMedalMatch && enableBronzeMedalMatch ? true : undefined,
+          bronzeMedalBestOf: showBronzeMedalMatch && enableBronzeMedalMatch
+            ? bronzeMedalBestOf
+            : undefined,
         }
       }, {
         onSuccess: async (newTournament) => {
@@ -368,14 +384,19 @@ export default function CreateTournament() {
                     )}
 
                     {type === "MULTI_STAGE" && groupCount >= 2 && (
-                      <div className="flex items-center justify-between">
-                        <Label htmlFor="enableThirdPlaceBracket" className="cursor-pointer">3rd Place Consolation Bracket</Label>
-                        <Switch
-                          id="enableThirdPlaceBracket"
-                          checked={enableThirdPlaceBracket}
-                          onCheckedChange={setEnableThirdPlaceBracket}
-                          data-testid="toggle-third-place-bracket"
-                        />
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-4">
+                          <Label htmlFor="enableThirdPlaceBracket" className="cursor-pointer">3rd Place Consolation Bracket</Label>
+                          <Switch
+                            id="enableThirdPlaceBracket"
+                            checked={enableThirdPlaceBracket}
+                            onCheckedChange={setEnableThirdPlaceBracket}
+                            data-testid="toggle-third-place-bracket"
+                          />
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Runs a separate knockout competition for all players who finish 3rd in their group during the group stage.
+                        </p>
                       </div>
                     )}
 
@@ -427,6 +448,49 @@ export default function CreateTournament() {
                             </Select>
                           </div>
                         </div>
+                      </div>
+                    )}
+
+                    {showBronzeMedalMatch && (
+                      <div className="space-y-3 border rounded-xl p-3 bg-orange-50/50 dark:bg-orange-950/20 border-orange-200/60 dark:border-orange-800/40">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-4">
+                            <Label htmlFor="enableBronzeMedalMatch" className="cursor-pointer">
+                              Bronze Medal Match
+                            </Label>
+                            <Switch
+                              id="enableBronzeMedalMatch"
+                              checked={enableBronzeMedalMatch}
+                              onCheckedChange={setEnableBronzeMedalMatch}
+                              data-testid="toggle-bronze-medal-match"
+                            />
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            The two losing semifinalists from the main knockout play to determine 3rd and 4th place overall.
+                          </p>
+                        </div>
+                        {enableBronzeMedalMatch && (
+                          <div className="space-y-1.5">
+                            <Label htmlFor="bronzeMedalBestOf" className="text-xs text-muted-foreground">
+                              Best of
+                            </Label>
+                            <Select
+                              value={bronzeMedalBestOf.toString()}
+                              onValueChange={value => setBronzeMedalBestOf(parseInt(value, 10))}
+                            >
+                              <SelectTrigger id="bronzeMedalBestOf" className="h-9" data-testid="select-bronze-best-of">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {[1, 3, 5, 7, 9, 11, 21].map(value => (
+                                  <SelectItem key={value} value={value.toString()}>
+                                    Best of {value}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
                       </div>
                     )}
 

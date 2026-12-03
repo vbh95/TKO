@@ -454,6 +454,233 @@ test("standalone knockout and double-elimination stages honor manual board assig
   }
 });
 
+for (const boardRotation of [false, true]) {
+  test(`bronze medal match progresses before the main final with board rotation ${boardRotation ? "on" : "off"}`, async () => {
+    const { rows, request, events } = await harness();
+    await request("post", api.tournaments.create.path, {
+      name: "Bronze medal progression",
+      type: "MULTI_STAGE",
+      randomize: false,
+      playerNames: Array.from({ length: 8 }, (_, index) => `Player ${index + 1}`),
+      settings: {
+        groupCount: 2,
+        seeded: true,
+        groupScheduleMode: boardRotation ? "board_rotation" : "standard",
+        numberOfBoards: boardRotation ? 1 : undefined,
+        enableBronzeMedalMatch: true,
+        bronzeMedalBestOf: 1,
+        enableThirdPlaceBracket: true,
+        knockoutBestOfByRound: { semiFinal: 1, final: 1 },
+        thirdPlaceBestOfByRound: { final: 1 },
+      },
+    });
+
+    for (const match of rows.matches.filter(item => item.stage === "GROUP")) {
+      const aWins = match.playerAId < match.playerBId;
+      await request("put", api.matches.update.path, {
+        scoreA: aWins ? 2 : 0,
+        scoreB: aWins ? 0 : 2,
+      }, { id: `${match.id}` });
+    }
+
+    const semis = rows.matches
+      .filter(match => match.roundKey === "SF")
+      .sort((a, b) => a.order - b.order);
+    const final = rows.matches.find(match => match.roundKey === "F");
+    const bronze = rows.matches.find(match => match.roundKey === "BRONZE");
+    const consolationFinal = rows.matches.find(match => match.roundKey === "TP_F");
+    assert.equal(semis.length, 2);
+    assert.ok(final && bronze && consolationFinal);
+    assert.ok(bronze.order < final.order, "the bronze match is queued before the main final");
+    assert.equal(bronze.bestOf, 1, "the bronze match uses its independent Best of setting");
+    assert.equal(bronze.stage, "KNOCKOUT", "the bronze match belongs to the main knockout");
+    assert.equal(consolationFinal.stage, "KNOCKOUT");
+    assert.ok(consolationFinal.roundKey.startsWith("TP_"), "the consolation final keeps a distinct identity");
+
+    const boardSession = (boardNumber: number) => ({ tournamentId: 1, boardNumber });
+    const start = (match: any, boardNumber: number, allowError = false) =>
+      request("post", "/api/scorer/matches/:matchId/start", {},
+        { matchId: `${match.id}` }, boardSession(boardNumber), allowError);
+    const finish = (match: any, boardNumber: number) =>
+      request("put", "/api/scorer/matches/:matchId", {
+        scoreA: 1, scoreB: 0,
+      }, { matchId: `${match.id}` }, boardSession(boardNumber));
+
+    assert.match(
+      (await start(bronze, bronze.boardNumber || 1, true)).message,
+      /Both players/,
+      "the bronze match cannot start before its semifinal losers are known",
+    );
+
+    for (const semi of semis) {
+      const boardNumber = semi.boardNumber || 1;
+      await start(semi, boardNumber);
+      await finish(semi, boardNumber);
+    }
+
+    const expectedBronzePlayers = [
+      semis[0].playerAId === semis[0].winnerId ? semis[0].playerBId : semis[0].playerAId,
+      semis[1].playerAId === semis[1].winnerId ? semis[1].playerBId : semis[1].playerAId,
+    ];
+    assert.deepEqual([bronze.playerAId, bronze.playerBId], expectedBronzePlayers);
+    assert.deepEqual([final.playerAId, final.playerBId], semis.map(match => match.winnerId));
+    assert.ok(events.some(event => event.type === "match" &&
+      event.args[2]?.id === bronze.id &&
+      event.args[2]?.playerAId === expectedBronzePlayers[0] &&
+      event.args[2]?.playerBId === expectedBronzePlayers[1]),
+    "both connected views receive the confirmed bronze participants");
+    assert.equal(bronze.status, "PENDING", "assignment never starts the bronze match automatically");
+
+    const finalBoard = final.boardNumber || 1;
+    const finalAssignment = await request(
+      "patch",
+      "/api/tournaments/:id/matches/:matchId/board",
+      { boardNumber: finalBoard },
+      { id: "1", matchId: `${final.id}` },
+      undefined,
+      true,
+    );
+    assert.equal(finalAssignment.message, "Complete the Bronze Medal Match before assigning the Main Final");
+    assert.equal((await start(final, finalBoard, true)).message,
+      "Complete the Bronze Medal Match before starting the Main Final");
+    const adminFinalAttempt = await request(
+      "put",
+      api.matches.update.path,
+      { scoreA: 1, scoreB: 0 },
+      { id: `${final.id}` },
+      undefined,
+      true,
+    );
+    assert.match(adminFinalAttempt.message, /Bronze Medal Match/,
+      "direct admin scoring cannot bypass the required match order");
+    assert.equal(final.status, "PENDING");
+
+    const bronzeBoard = boardRotation ? 1 : 2;
+    const assignedBronze = await request(
+      "patch",
+      "/api/tournaments/:id/matches/:matchId/board",
+      { boardNumber: bronzeBoard },
+      { id: "1", matchId: `${bronze.id}` },
+    );
+    assert.equal(assignedBronze.boardNumber, bronzeBoard, "manual assignment uses normal board controls");
+    assert.ok(events.some(event => event.type === "board" && event.args[1] === bronzeBoard),
+      "board reassignment notifies the selected tablet immediately");
+    const bronzeBoardData = await request(
+      "get",
+      "/api/scorer/board-data",
+      {},
+      {},
+      boardSession(bronzeBoard),
+    );
+    assert.ok(bronzeBoardData.matches.some(match => match.id === bronze.id),
+      "tablet refresh recovers the manual bronze assignment");
+    await start(bronze, bronzeBoard);
+    await finish(bronze, bronzeBoard);
+
+    await request("put", api.matches.update.path, {
+      scoreA: 1, scoreB: 0,
+    }, { id: `${consolationFinal.id}` });
+    assert.equal(consolationFinal.winnerId, consolationFinal.playerAId,
+      "the consolation winner remains separate from the bronze winner");
+
+    await start(final, finalBoard);
+    await finish(final, finalBoard);
+    assert.equal(rows.tournaments[0].status, "COMPLETED");
+    assert.equal(bronze.winnerId, expectedBronzePlayers[0]);
+    const bronzeLoser = expectedBronzePlayers.find(playerId => playerId !== bronze.winnerId);
+    assert.ok(bronzeLoser, "the bronze match identifies a distinct fourth-place player");
+    assert.notEqual(bronzeLoser, bronze.winnerId);
+  });
+}
+
+for (const groupCount of [2, 3, 4, 5, 6, 7, 8]) {
+  for (const boardRotation of [false, true]) {
+    test(`bronze match generation supports ${groupCount} groups, rotation ${boardRotation ? "on" : "off"}`, async () => {
+      const { rows, request } = await harness();
+      await request("post", api.tournaments.create.path, {
+        name: "Bronze match generation matrix",
+        type: "MULTI_STAGE",
+        randomize: false,
+        playerNames: Array.from({ length: groupCount * 4 }, (_, index) => `Player ${index + 1}`),
+        settings: {
+          groupCount,
+          seeded: true,
+          groupScheduleMode: boardRotation ? "board_rotation" : "standard",
+          numberOfBoards: boardRotation && groupCount % 2 === 0 ? groupCount / 2 : undefined,
+          enableBronzeMedalMatch: true,
+          bronzeMedalBestOf: 9,
+          enableThirdPlaceBracket: false,
+        },
+      });
+
+      const bronzeMatches = rows.matches.filter(match => match.roundKey === "BRONZE");
+      const mainFinals = rows.matches.filter(match => match.roundKey === "F");
+      assert.equal(bronzeMatches.length, 1);
+      assert.equal(mainFinals.length, 1);
+      assert.equal(bronzeMatches[0].bestOf, 9);
+      assert.equal(bronzeMatches[0].stage, "KNOCKOUT");
+      assert.ok(bronzeMatches[0].order < mainFinals[0].order);
+      assert.equal(rows.matches.some(match => match.roundKey.startsWith("TP_")), false,
+        "the bronze match does not create a consolation bracket");
+    });
+  }
+}
+
+test("standalone knockout can enable bronze without changing the disabled default", async () => {
+  const disabled = await harness();
+  await disabled.request("post", api.tournaments.create.path, {
+    name: "No bronze by default",
+    type: "KNOCKOUT",
+    randomize: false,
+    playerNames: ["A", "B", "C", "D"],
+    settings: { numBoards: 2 },
+  });
+  assert.equal(disabled.rows.matches.some(match => match.roundKey === "BRONZE"), false);
+
+  const enabled = await harness();
+  await enabled.request("post", api.tournaments.create.path, {
+    name: "Standalone bronze match",
+    type: "KNOCKOUT",
+    randomize: false,
+    playerNames: ["A", "B", "C", "D"],
+    settings: { numBoards: 2, enableBronzeMedalMatch: true, bronzeMedalBestOf: 3 },
+  });
+  const semis = enabled.rows.matches.filter(match => match.roundKey === "SF").sort((a, b) => a.order - b.order);
+  const bronze = enabled.rows.matches.find(match => match.roundKey === "BRONZE");
+  const final = enabled.rows.matches.find(match => match.roundKey === "F");
+  assert.equal(semis.length, 2);
+  assert.ok(bronze && final);
+  assert.equal(bronze.bestOf, 3);
+  assert.ok(bronze.order < final.order);
+
+  const session = (boardNumber: number) => ({ tournamentId: 1, boardNumber });
+  const start = (match: any, boardNumber: number, allowError = false) =>
+    enabled.request("post", "/api/scorer/matches/:matchId/start", {},
+      { matchId: `${match.id}` }, session(boardNumber), allowError);
+  const finish = (match: any, boardNumber: number) =>
+    enabled.request("put", "/api/scorer/matches/:matchId", {
+      scoreA: Math.ceil(match.bestOf / 2), scoreB: 0,
+    }, { matchId: `${match.id}` }, session(boardNumber));
+
+  for (const [index, semi] of semis.entries()) {
+    const boardNumber = semi.boardNumber || index + 1;
+    await start(semi, boardNumber);
+    await finish(semi, boardNumber);
+  }
+
+  assert.deepEqual([bronze.playerAId, bronze.playerBId], semis.map(match =>
+    match.playerAId === match.winnerId ? match.playerBId : match.playerAId,
+  ));
+  assert.deepEqual([final.playerAId, final.playerBId], semis.map(match => match.winnerId));
+  assert.match((await start(final, final.boardNumber || 1, true)).message, /Bronze Medal Match/);
+
+  await start(bronze, bronze.boardNumber || 1);
+  await finish(bronze, bronze.boardNumber || 1);
+  await start(final, final.boardNumber || 1);
+  await finish(final, final.boardNumber || 1);
+  assert.equal(enabled.rows.tournaments[0].status, "COMPLETED");
+});
+
 test("board reassignment cannot move a live match or send another match to its occupied board", async () => {
   const { rows, request } = await harness();
   await request("post", api.tournaments.create.path, {

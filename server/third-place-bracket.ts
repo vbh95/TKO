@@ -122,7 +122,10 @@ export function getKnockoutProgressionUpdate(
   thirdPlaceBracket: boolean,
 ): ThirdPlaceMatchUpdate | null {
   const sorted = matches
-    .filter(match => match.roundKey.startsWith("TP_") === thirdPlaceBracket)
+    .filter(match =>
+      match.roundKey.startsWith("TP_") === thirdPlaceBracket &&
+      (thirdPlaceBracket || match.roundKey !== "BRONZE"),
+    )
     .sort((a, b) => a.order - b.order);
   const source = sorted.find(match => match.id === sourceMatchId);
   if (!source) return null;
@@ -352,6 +355,7 @@ export function getThirdPlaceQualifierIds(
 export function shouldCompleteTournament(
   matches: Array<Pick<ThirdPlaceBracketMatch, "stage" | "roundKey" | "status">>,
   thirdPlaceEnabled: boolean,
+  bronzeMedalEnabled = false,
 ): boolean {
   if (matches.length === 0) return false;
 
@@ -372,10 +376,28 @@ export function shouldCompleteTournament(
     return false;
   }
 
-  if (!thirdPlaceEnabled) return true;
-  const thirdPlaceFinals = matches.filter(match =>
-    match.stage === "KNOCKOUT" && match.roundKey === "TP_F",
-  );
-  return thirdPlaceFinals.length > 0 &&
-    thirdPlaceFinals.every(match => match.status === "COMPLETED");
+  if (thirdPlaceEnabled) {
+    const thirdPlaceFinals = matches.filter(match =>
+      match.stage === "KNOCKOUT" && match.roundKey === "TP_F",
+    );
+    if (
+      thirdPlaceFinals.length === 0 ||
+      !thirdPlaceFinals.every(match => match.status === "COMPLETED")
+    ) {
+      return false;
+    }
+  }
+
+  if (bronzeMedalEnabled) {
+    const bronzeMatches = matches.filter(match =>
+      match.stage === "KNOCKOUT" && match.roundKey === "BRONZE",
+    );
+    if (
+      bronzeMatches.length === 0 ||
+      !bronzeMatches.every(match => match.status === "COMPLETED")
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
