@@ -41,6 +41,7 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
   const maintenance = { scans: 0 };
   const rows: Record<string, any[]> = {
     tournaments: [], players: [], groups: [], memberships: [], matches: [],
+    leagues: [], leagueManualResults: [],
   };
   const copy = (value: any) => structuredClone(value);
   const insert = (table: string, value: any) => {
@@ -70,6 +71,14 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
     getTournament: async (id: number) => copy(rows.tournaments.find(item => item.id === id)),
     getTournamentByShareToken: async (shareToken: string) =>
       copy(rows.tournaments.find(item => item.shareToken === shareToken)),
+    getLeague: async (id: number) => copy(rows.leagues.find(item => item.id === id)),
+    getLeagueByShareToken: async (shareToken: string) =>
+      copy(rows.leagues.find(item => item.shareToken === shareToken)),
+    getTournamentsByLeagueId: async (id: number) =>
+      copy(rows.tournaments.filter(item => item.leagueId === id)),
+    getLeagueManualResults: async (id: number) =>
+      copy(rows.leagueManualResults.filter(item => item.leagueId === id)),
+    getMatchNotesByMatchIds: async () => [],
     getMatch: async (id: number) => copy(rows.matches.find(item => item.id === id)),
     getMatchesByTournamentId: async (id: number) => copy(rows.matches.filter(item => item.tournamentId === id)),
     getGroupsByTournamentId: async (id: number) => copy(rows.groups.filter(item => item.tournamentId === id)),
@@ -109,7 +118,7 @@ async function harness(options: { skipStartupBackfill?: boolean } = {}) {
       status(code: number) { this.code = code; return this; },
       json(data: any) { this.data = data; return this; },
     };
-    await handler({ body, params, user: { id: 1 }, boardSession }, res);
+    await handler({ body, params, user: { id: 1 }, boardSession, isAuthenticated: () => true }, res);
     assert.ok(allowError || res.code < 400, `${path}: ${res.code} ${JSON.stringify(res.data)}`);
     return res.data;
   };
@@ -682,6 +691,123 @@ for (const groupCount of [2, 3, 4, 5, 6, 7, 8]) {
     });
   }
 }
+
+test("private and public league standings recalculate bronze placement points", async () => {
+  const { rows, request } = await harness({ skipStartupBackfill: true });
+  rows.leagues.push({
+    id: 1,
+    userId: 1,
+    name: "Bronze points league",
+    shareToken: "bronze-points-share",
+    promotionCount: 0,
+    relegationCount: 0,
+  });
+  const tournament = {
+    id: 1,
+    leagueId: 1,
+    name: "Bronze points event",
+    status: "COMPLETED",
+    settings: { enableBronzeMedalMatch: true },
+  };
+  rows.tournaments.push(tournament);
+
+  const players = [
+    "Final winner", "Bronze loser", "Final runner-up", "Bronze winner",
+    "R16 loser", "QF winner", "QF loser", "Group player A", "Group player B",
+  ].map((name, index) => ({
+    id: index + 1,
+    tournamentId: 1,
+    name,
+  }));
+  rows.players.push(...players);
+
+  const addMatch = (
+    roundKey: string,
+    playerAId: number,
+    playerBId: number,
+    winnerId: number,
+    stage = "KNOCKOUT",
+  ) => {
+    const playerA = players.find(player => player.id === playerAId)!;
+    const playerB = players.find(player => player.id === playerBId)!;
+    rows.matches.push({
+      id: rows.matches.length + 1,
+      tournamentId: 1,
+      stage,
+      roundKey,
+      status: "COMPLETED",
+      playerAId,
+      playerBId,
+      playerA,
+      playerB,
+      winnerId,
+      scoreA: winnerId === playerAId ? 3 : 1,
+      scoreB: winnerId === playerBId ? 3 : 1,
+    });
+  };
+
+  addMatch("SF", 1, 2, 1);
+  addMatch("SF", 3, 4, 3);
+  addMatch("BRONZE", 2, 4, 4);
+  addMatch("F", 1, 3, 1);
+  addMatch("R16", 5, 6, 6);
+  addMatch("QF", 6, 7, 7);
+  addMatch("group", 8, 9, 8, "GROUP");
+
+  const getStandings = async () => {
+    const [privateData, publicData] = await Promise.all([
+      request("get", "/api/leagues/:id/standings", {}, { id: "1" }),
+      request("get", "/api/public/league/:shareToken", {}, { shareToken: "bronze-points-share" }),
+    ]);
+    const points = (standings: any[]) => Object.fromEntries(
+      standings.map(row => [row.name, row.points]),
+    );
+    assert.deepEqual(points(publicData.standings), points(privateData.standings),
+      "the shared and private league tables use the same points");
+    return points(privateData.standings);
+  };
+
+  assert.deepEqual(await getStandings(), {
+    "Final winner": 40,
+    "Bronze loser": 20,
+    "Final runner-up": 30,
+    "Bronze winner": 25,
+    "R16 loser": 8,
+    "QF winner": 10,
+    "QF loser": 10,
+    "Group player A": 5,
+    "Group player B": 5,
+  });
+
+  const bronzeMatch = rows.matches.find(match => match.roundKey === "BRONZE")!;
+  bronzeMatch.winnerId = 2;
+  assert.deepEqual(await getStandings(), {
+    "Final winner": 40,
+    "Bronze loser": 25,
+    "Final runner-up": 30,
+    "Bronze winner": 20,
+    "R16 loser": 8,
+    "QF winner": 10,
+    "QF loser": 10,
+    "Group player A": 5,
+    "Group player B": 5,
+  }, "correcting Bronze immediately swaps only the third- and fourth-place totals");
+
+  bronzeMatch.status = "PENDING";
+  bronzeMatch.winnerId = null;
+  const resetPoints = await getStandings();
+  assert.equal(resetPoints["Bronze loser"], 20);
+  assert.equal(resetPoints["Bronze winner"], 20,
+    "resetting Bronze restores both semifinalists to the unfinalized 20-point total");
+
+  tournament.settings.enableBronzeMedalMatch = false;
+  const disabledPoints = await getStandings();
+  assert.equal(disabledPoints["Bronze loser"], 20);
+  assert.equal(disabledPoints["Bronze winner"], 20,
+    "Bronze results do not change the normal semifinal points when the setting is disabled");
+  assert.equal(disabledPoints["R16 loser"], 5,
+    "legacy tournaments without Bronze retain their previous R16 league total");
+});
 
 test("standalone knockout can enable bronze without changing the disabled default", async () => {
   const disabled = await harness();

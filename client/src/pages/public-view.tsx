@@ -1399,7 +1399,8 @@ export default function PublicView() {
                       if (p > bestPriority) { bestPriority = p; bestRound = m.roundKey; }
                     }
                     if (m.roundKey === 'F' && m.status === 'COMPLETED' && m.winnerId === playerId) wonFinal = true;
-                    if (m.roundKey === 'BRONZE' && m.status === 'COMPLETED') {
+                    if ((tournament.settings as any)?.enableBronzeMedalMatch &&
+                        m.roundKey === 'BRONZE' && m.status === 'COMPLETED') {
                       bronzePlace = m.winnerId === playerId ? 3 : 4;
                     }
                   }
@@ -1429,9 +1430,11 @@ export default function PublicView() {
                   return 'bg-muted text-muted-foreground border-border';
                 };
 
-                const getPoints = (bestRound: string, wonFinal: boolean) => {
+                const getPoints = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                   if (bestRound === 'F' && wonFinal) return 40;
                   if (bestRound === 'F') return 30;
+                  if (bronzePlace === 3) return 25;
+                  if (bronzePlace === 4) return 20;
                   if (bestRound === 'SF') return 20;
                   if (bestRound === 'QF') return 10;
                   if (bestRound === 'R16') return 8;
@@ -1458,7 +1461,7 @@ export default function PublicView() {
                     bronzePlace,
                     label: getLabel(bestRound, wonFinal, bronzePlace),
                     badgeColor: getBadgeColor(bestRound, wonFinal, bronzePlace),
-                    points: getPoints(bestRound, wonFinal),
+                    points: getPoints(bestRound, wonFinal, bronzePlace),
                     legsWon: getTotalLegsWon(p.id),
                   };
                 }).sort((a: any, b: any) => b.points - a.points || b.legsWon - a.legsWon);

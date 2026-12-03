@@ -34,6 +34,7 @@ import {
   getTournamentBoardCount,
 } from "./board-assignment";
 import { withBoardOperationLocks } from "./board-operation-lock";
+import { getTournamentLeaguePoints } from "./league-points";
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -3401,27 +3402,13 @@ export async function registerRoutes(
 
     const leagueTournaments = await storage.getTournamentsByLeagueId(leagueId);
 
-    const STAGE_POINTS: Record<string, number> = {
-      'GROUP': 5,
-      'QF': 10,
-      'SF': 20,
-      'RUNNER_UP': 30,
-      'WINNER': 40,
-    };
-
     const playerAgg: Record<string, { name: string; points: number; legsWon: number; legsLost: number; tournaments: number; wins: number }> = {};
 
     for (const t of leagueTournaments) {
       const allMatches = await storage.getMatchesByTournamentId(t.id);
       const playersList = await storage.getPlayersByTournamentId(t.id);
       const completedMatches = allMatches.filter(m => m.status === 'COMPLETED');
-
-      const eliminationMatches = completedMatches.filter(m =>
-        m.stage === 'KNOCKOUT' || m.stage === 'WINNERS_BRACKET' || m.stage === 'LOSERS_BRACKET' || m.stage === 'GRAND_FINAL'
-      );
-      const finalMatch = eliminationMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
-      const sfMatches = eliminationMatches.filter(m => m.roundKey === 'SF');
-      const qfMatches = eliminationMatches.filter(m => m.roundKey === 'QF');
+      const finalMatch = completedMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
 
       for (const player of playersList) {
         const key = player.name.replace(/\s+/g, ' ').toLowerCase().trim();
@@ -3442,20 +3429,13 @@ export async function registerRoutes(
             playerAgg[key].legsLost += isA ? (m.scoreB || 0) : (m.scoreA || 0);
           });
 
-        let stage = 'GROUP';
-        if (finalMatch && finalMatch.winnerId === player.id) {
-          stage = 'WINNER';
-        } else if (finalMatch && (finalMatch.playerAId === player.id || finalMatch.playerBId === player.id)) {
-          stage = 'RUNNER_UP';
-        } else if (sfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'SF';
-        } else if (qfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'QF';
-        }
-
-        playerAgg[key].points += STAGE_POINTS[stage] || 0;
+        playerAgg[key].points += getTournamentLeaguePoints(
+          player.id,
+          allMatches,
+          !!(t.settings as any)?.enableBronzeMedalMatch,
+        );
         playerAgg[key].tournaments += 1;
-        if (stage === 'WINNER') playerAgg[key].wins += 1;
+        if (finalMatch?.winnerId === player.id) playerAgg[key].wins += 1;
       }
     }
 
@@ -3661,14 +3641,6 @@ export async function registerRoutes(
 
     const leagueTournaments = await storage.getTournamentsByLeagueId(league.id);
 
-    const STAGE_POINTS: Record<string, number> = {
-      'GROUP': 5,
-      'QF': 10,
-      'SF': 20,
-      'RUNNER_UP': 30,
-      'WINNER': 40,
-    };
-
     const playerAgg: Record<string, { name: string; points: number; legsWon: number; legsLost: number; tournaments: number; wins: number }> = {};
     const playerMatches: Record<string, Array<{
       tournamentName: string;
@@ -3699,6 +3671,7 @@ export async function registerRoutes(
         storage.getPlayersByTournamentId(t.id),
       ]);
       const completedMatches = allMatches.filter(m => m.status === 'COMPLETED');
+      const finalMatch = completedMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
 
       const tNotes = Date.now();
       const notesList = await storage.getMatchNotesByMatchIds(completedMatches.map(m => m.id));
@@ -3707,13 +3680,6 @@ export async function registerRoutes(
         matchNoteMap[note.matchId] = note;
       }
       console.log(`[perf] league ${league.id} tournament ${t.id} fetch=${Date.now() - tT}ms notes(${completedMatches.length})=${Date.now() - tNotes}ms`);
-
-      const eliminationMatches = completedMatches.filter(m =>
-        m.stage === 'KNOCKOUT' || m.stage === 'WINNERS_BRACKET' || m.stage === 'LOSERS_BRACKET' || m.stage === 'GRAND_FINAL'
-      );
-      const finalMatch = eliminationMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
-      const sfMatches = eliminationMatches.filter(m => m.roundKey === 'SF');
-      const qfMatches = eliminationMatches.filter(m => m.roundKey === 'QF');
 
       for (const player of playersList) {
         const key = player.name.replace(/\s+/g, ' ').toLowerCase().trim();
@@ -3769,20 +3735,13 @@ export async function registerRoutes(
           });
         });
 
-        let stage = 'GROUP';
-        if (finalMatch && finalMatch.winnerId === player.id) {
-          stage = 'WINNER';
-        } else if (finalMatch && (finalMatch.playerAId === player.id || finalMatch.playerBId === player.id)) {
-          stage = 'RUNNER_UP';
-        } else if (sfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'SF';
-        } else if (qfMatches.some(m => m.playerAId === player.id || m.playerBId === player.id)) {
-          stage = 'QF';
-        }
-
-        playerAgg[key].points += STAGE_POINTS[stage] || 0;
+        playerAgg[key].points += getTournamentLeaguePoints(
+          player.id,
+          allMatches,
+          !!(t.settings as any)?.enableBronzeMedalMatch,
+        );
         playerAgg[key].tournaments += 1;
-        if (stage === 'WINNER') playerAgg[key].wins += 1;
+        if (finalMatch?.winnerId === player.id) playerAgg[key].wins += 1;
       }
     }
     console.log(`[perf] league ${league.id} tournament loop done=${Date.now() - t0}ms`);
