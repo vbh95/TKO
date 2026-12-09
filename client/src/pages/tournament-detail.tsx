@@ -780,6 +780,19 @@ export default function TournamentDetail() {
     }));
   })();
 
+  const getTpRoundDisplayName = (roundKey: string): string => {
+    switch (roundKey) {
+      case 'T34_R16': return 'Round of 16';
+      case 'TP_QF':
+      case 'T34_QF': return 'Quarter-Finals';
+      case 'TP_SF':
+      case 'T34_SF': return 'Semi-Finals';
+      case 'TP_F':
+      case 'T34_F': return 'Final';
+      default: return roundKey;
+    }
+  };
+
   const tpSlotLabels = (() => {
     const labels: Record<number, { a: string; b: string }> = {};
     const tpFirstRound = tpMatchData[0];
@@ -821,19 +834,6 @@ export default function TournamentDetail() {
     }
     return labels;
   })();
-
-  const getTpRoundDisplayName = (roundKey: string): string => {
-    switch (roundKey) {
-      case 'T34_R16': return 'Round of 16';
-      case 'TP_QF':
-      case 'T34_QF': return 'Quarter-Finals';
-      case 'TP_SF':
-      case 'T34_SF': return 'Semi-Finals';
-      case 'TP_F':
-      case 'T34_F': return 'Final';
-      default: return roundKey;
-    }
-  };
 
   const groupStandings = groups.length > 0
     ? groups.map((group: any) => {

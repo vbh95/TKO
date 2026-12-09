@@ -468,7 +468,6 @@ export default function CreateTournament() {
                               setEnableThirdAndFourthPlaceBracket(checked);
                               if (checked) {
                                 setEnableThirdPlaceBracket(false);
-                                setUseUpdatedConsolationPoints(true);
                               }
                             }}
                             disabled={!thirdFourthEligible}
