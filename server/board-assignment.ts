@@ -3,6 +3,10 @@ import {
   getThirdPlaceBoardNumber,
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
+import {
+  getThirdFourthPlaceBoardNumber,
+  isThirdFourthPlaceRound,
+} from "@shared/third-fourth-place-bracket";
 
 export type ScheduledMatch = {
   id: number;
@@ -11,6 +15,9 @@ export type ScheduledMatch = {
   order: number;
   groupId?: number | null;
   boardNumber?: number | null;
+  status?: string;
+  playerAId?: number | null;
+  playerBId?: number | null;
 };
 
 export type ScheduledGroup = {
@@ -74,6 +81,22 @@ export function getDefaultMatchBoardNumber(
     return getThirdPlaceBoardNumber(matchIndex, groupCount, settings);
   }
 
+  if (
+    match.stage === "KNOCKOUT" &&
+    settings.enableThirdAndFourthPlaceBracket &&
+    groupCount > 0
+  ) {
+    const boardCount = hasValidBoardRotation(groupCount, settings)
+      ? settings.numberOfBoards || groupCount
+      : groupCount;
+    if (match.roundKey === "BRONZE") return Math.min(2, boardCount);
+    return getThirdFourthPlaceBoardNumber(
+      matchIndex,
+      isThirdFourthPlaceRound(match.roundKey),
+      boardCount,
+    );
+  }
+
   if (match.stage !== "KNOCKOUT") {
     return (matchIndex % getTournamentBoardCount([], settings, matches)) + 1;
   }
@@ -118,6 +141,13 @@ export function getEffectiveMatchBoardNumber(
   groups: ScheduledGroup[],
   settings: TournamentSettings | undefined,
 ): number | null {
+  if (
+    isThirdFourthPlaceRound(match.roundKey) &&
+    match.status === "COMPLETED" &&
+    Boolean(match.playerAId) !== Boolean(match.playerBId)
+  ) {
+    return null;
+  }
   if (match.boardNumber != null) return match.boardNumber;
 
   if (match.stage === "GROUP" && match.groupId != null) {

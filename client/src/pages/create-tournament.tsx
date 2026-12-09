@@ -20,6 +20,7 @@ import { Loader2, Plus, Trash2, Trophy, Users, History, UserPlus, X } from "luci
 import { useToast } from "@/hooks/use-toast";
 import { Separator } from "@/components/ui/separator";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
+import { isThirdFourthPlaceEligible } from "@shared/third-fourth-place-bracket";
 
 export default function CreateTournament() {
   const [, setLocation] = useLocation();
@@ -59,6 +60,12 @@ export default function CreateTournament() {
     const [tpQfBestOf, setTpQfBestOf] = useState(3);
     const [tpSfBestOf, setTpSfBestOf] = useState(5);
     const [tpFBestOf, setTpFBestOf] = useState(7);
+    const [enableThirdAndFourthPlaceBracket, setEnableThirdAndFourthPlaceBracket] = useState(false);
+    const [t34R16BestOf, setT34R16BestOf] = useState(5);
+    const [t34QfBestOf, setT34QfBestOf] = useState(5);
+    const [t34SfBestOf, setT34SfBestOf] = useState(5);
+    const [t34FBestOf, setT34FBestOf] = useState(7);
+    const [useUpdatedConsolationPoints, setUseUpdatedConsolationPoints] = useState(false);
     const [enableBronzeMedalMatch, setEnableBronzeMedalMatch] = useState(false);
     const [bronzeMedalBestOf, setBronzeMedalBestOf] = useState(7);
 
@@ -86,10 +93,23 @@ export default function CreateTournament() {
     const bronzeMedalEligible = mainKnockoutQualifierCount >= 4 && showSF;
     const showTpQF = groupCount >= 5;
     const showTpSF = groupCount >= 3;
+    const thirdFourthEligible = isThirdFourthPlaceEligible(
+      type,
+      setupPlayerCount,
+      groupCount,
+      2,
+    );
+    const showT34R16 = groupCount >= 5;
+    const showT34QF = groupCount >= 3;
+    const showT34SF = groupCount >= 2;
 
     useEffect(() => {
       if (!bronzeMedalEligible) setEnableBronzeMedalMatch(false);
     }, [bronzeMedalEligible]);
+
+    useEffect(() => {
+      if (!thirdFourthEligible) setEnableThirdAndFourthPlaceBracket(false);
+    }, [thirdFourthEligible]);
 
     const handleAddPlayer = () => {
       if (players.length >= 48) return;
@@ -189,6 +209,15 @@ export default function CreateTournament() {
         }
       }
 
+      if (enableThirdAndFourthPlaceBracket && !thirdFourthEligible) {
+        toast({
+          title: "Configuration not eligible",
+          description: "The 3rd & 4th place bracket requires 2–8 groups, at least four players in every group, and the top two qualifying for the main knockout.",
+          variant: "destructive",
+        });
+        return;
+      }
+
       create({
         name,
         type,
@@ -220,6 +249,24 @@ export default function CreateTournament() {
             ...(showTpSF ? { semiFinal: tpSfBestOf } : {}),
             final: tpFBestOf,
           } : undefined,
+          enableThirdAndFourthPlaceBracket:
+            type === "MULTI_STAGE" && thirdFourthEligible && enableThirdAndFourthPlaceBracket
+              ? true
+              : undefined,
+          thirdAndFourthPlaceBestOfByRound:
+            type === "MULTI_STAGE" && thirdFourthEligible && enableThirdAndFourthPlaceBracket
+              ? {
+                  ...(showT34R16 ? { lastSixteen: t34R16BestOf } : {}),
+                  ...(showT34QF ? { quarterFinal: t34QfBestOf } : {}),
+                  ...(showT34SF ? { semiFinal: t34SfBestOf } : {}),
+                  final: t34FBestOf,
+                }
+              : undefined,
+          consolationPointsPolicy:
+            (enableThirdPlaceBracket || enableThirdAndFourthPlaceBracket) &&
+            useUpdatedConsolationPoints
+              ? "v2"
+              : undefined,
           enableBronzeMedalMatch: bronzeMedalEligible && enableBronzeMedalMatch ? true : undefined,
           bronzeMedalBestOf: bronzeMedalEligible && enableBronzeMedalMatch
             ? bronzeMedalBestOf
@@ -396,13 +443,52 @@ export default function CreateTournament() {
                           <Switch
                             id="enableThirdPlaceBracket"
                             checked={enableThirdPlaceBracket}
-                            onCheckedChange={setEnableThirdPlaceBracket}
+                            onCheckedChange={(checked) => {
+                              setEnableThirdPlaceBracket(checked);
+                              if (checked) setEnableThirdAndFourthPlaceBracket(false);
+                            }}
                             data-testid="toggle-third-place-bracket"
                           />
                         </div>
                         <p className="text-xs text-muted-foreground">
                           Runs a separate knockout competition for all players who finish 3rd in their group during the group stage.
                         </p>
+                      </div>
+                    )}
+
+                    {type === "MULTI_STAGE" && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-4">
+                          <Label
+                            htmlFor="enableThirdAndFourthPlaceBracket"
+                            className={thirdFourthEligible
+                              ? "cursor-pointer"
+                              : "cursor-not-allowed text-muted-foreground"}
+                          >
+                            3rd &amp; 4th Place Consolation Bracket
+                          </Label>
+                          <Switch
+                            id="enableThirdAndFourthPlaceBracket"
+                            checked={enableThirdAndFourthPlaceBracket}
+                            onCheckedChange={(checked) => {
+                              setEnableThirdAndFourthPlaceBracket(checked);
+                              if (checked) {
+                                setEnableThirdPlaceBracket(false);
+                                setUseUpdatedConsolationPoints(true);
+                              }
+                            }}
+                            disabled={!thirdFourthEligible}
+                            data-testid="toggle-third-fourth-place-bracket"
+                          />
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Players finishing 3rd and 4th in each group qualify for a separate knockout bracket. Players finishing 1st and 2nd qualify for the main knockout bracket, while players finishing 5th or lower are eliminated.
+                        </p>
+                        {!thirdFourthEligible && (
+                          <p className="text-xs text-muted-foreground" data-testid="text-third-fourth-requirement">
+                            Requires 2–8 groups with at least four players in every group and the top two players qualifying for the main knockout.
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -454,6 +540,78 @@ export default function CreateTournament() {
                             </Select>
                           </div>
                         </div>
+                      </div>
+                    )}
+
+                    {type === "MULTI_STAGE" &&
+                      thirdFourthEligible &&
+                      enableThirdAndFourthPlaceBracket && (
+                      <div className="space-y-3 border rounded-xl p-3 bg-amber-50/50 dark:bg-amber-950/20 border-amber-200/60 dark:border-amber-800/40">
+                        <Label className="text-sm font-semibold text-amber-800 dark:text-amber-300">
+                          3rd &amp; 4th Place Match Formats
+                        </Label>
+                        <div className={`grid gap-3 ${showT34R16 ? "md:grid-cols-4" : showT34QF ? "md:grid-cols-3" : "md:grid-cols-2"}`}>
+                          {showT34R16 && (
+                            <div className="space-y-1.5">
+                              <Label htmlFor="t34R16BestOf" className="text-xs text-muted-foreground">Round of 16</Label>
+                              <Select value={t34R16BestOf.toString()} onValueChange={value => setT34R16BestOf(parseInt(value, 10))}>
+                                <SelectTrigger id="t34R16BestOf" className="h-9"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  {[1, 3, 5, 7, 9, 11].map(value => <SelectItem key={value} value={value.toString()}>Best of {value}</SelectItem>)}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+                          {showT34QF && (
+                            <div className="space-y-1.5">
+                              <Label htmlFor="t34QfBestOf" className="text-xs text-muted-foreground">Quarter-finals</Label>
+                              <Select value={t34QfBestOf.toString()} onValueChange={value => setT34QfBestOf(parseInt(value, 10))}>
+                                <SelectTrigger id="t34QfBestOf" className="h-9"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  {[1, 3, 5, 7, 9, 11].map(value => <SelectItem key={value} value={value.toString()}>Best of {value}</SelectItem>)}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+                          {showT34SF && (
+                            <div className="space-y-1.5">
+                              <Label htmlFor="t34SfBestOf" className="text-xs text-muted-foreground">Semi-finals</Label>
+                              <Select value={t34SfBestOf.toString()} onValueChange={value => setT34SfBestOf(parseInt(value, 10))}>
+                                <SelectTrigger id="t34SfBestOf" className="h-9"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  {[1, 3, 5, 7, 9, 11].map(value => <SelectItem key={value} value={value.toString()}>Best of {value}</SelectItem>)}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+                          <div className="space-y-1.5">
+                            <Label htmlFor="t34FBestOf" className="text-xs text-muted-foreground">Final</Label>
+                            <Select value={t34FBestOf.toString()} onValueChange={value => setT34FBestOf(parseInt(value, 10))}>
+                              <SelectTrigger id="t34FBestOf" className="h-9"><SelectValue /></SelectTrigger>
+                              <SelectContent>
+                                {[1, 3, 5, 7, 9, 11].map(value => <SelectItem key={value} value={value.toString()}>Best of {value}</SelectItem>)}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {type === "MULTI_STAGE" &&
+                      (enableThirdPlaceBracket || enableThirdAndFourthPlaceBracket) && (
+                      <div className="flex items-start justify-between gap-4 rounded-lg border p-3">
+                        <div className="space-y-1">
+                          <Label htmlFor="useUpdatedConsolationPoints">Updated consolation league points</Label>
+                          <p className="text-xs text-muted-foreground">
+                            Use the updated points policy for this tournament only. Historical results stay unchanged.
+                          </p>
+                        </div>
+                        <Switch
+                          id="useUpdatedConsolationPoints"
+                          checked={useUpdatedConsolationPoints}
+                          onCheckedChange={setUseUpdatedConsolationPoints}
+                          data-testid="toggle-updated-consolation-points"
+                        />
                       </div>
                     )}
 

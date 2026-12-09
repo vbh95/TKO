@@ -6,6 +6,7 @@ import {
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
 import { BRONZE_MEDAL_ROUND_KEY } from "./bronze-medal-match";
+import { getThirdFourthPlaceBoardNumber, getThirdFourthPlaceRounds } from "@shared/third-fourth-place-bracket";
 
 function groupLabel(index: number): string {
   return `Group ${String.fromCharCode(65 + index)}`;
@@ -640,6 +641,44 @@ export async function generateMultiStageMatches(
           const board = getThirdPlaceBoardNumber(i, groupCount, settings);
           await storage.updateMatch(roundMatches[i].id, { boardNumber: board } as any);
         }
+      }
+    }
+  }
+
+  if (settings.enableThirdAndFourthPlaceBracket && groupCount >= 2 && groupCount <= 8) {
+    const thirdFourthRounds = getThirdFourthPlaceRounds(groupCount * 2);
+    const boardCount = settings.groupScheduleMode === "board_rotation" &&
+      settings.numberOfBoards &&
+      groupCount === settings.numberOfBoards * 2
+      ? settings.numberOfBoards
+      : groupCount;
+    for (const { roundKey, matchCount } of thirdFourthRounds) {
+      const roundName = roundKey.slice("T34_".length);
+      const configuredLength = settings.thirdAndFourthPlaceBestOfByRound;
+      const bestOf = roundName === "R16"
+        ? configuredLength?.lastSixteen
+        : roundName === "QF"
+          ? configuredLength?.quarterFinal
+          : roundName === "SF"
+            ? configuredLength?.semiFinal
+            : configuredLength?.final;
+      const mainRoundKey = roundName === "R16" ? "R16" : roundName;
+      for (let matchIndex = 0; matchIndex < matchCount; matchIndex++) {
+        await storage.createMatch({
+          tournamentId,
+          stage: "KNOCKOUT",
+          roundKey,
+          groupId: null,
+          playerAId: null,
+          playerBId: null,
+          scoreA: 0,
+          scoreB: 0,
+          bestOf: bestOf || getBestOfForRound(mainRoundKey, settings),
+          status: "PENDING",
+          winnerId: null,
+          order: matchOrder++,
+          boardNumber: getThirdFourthPlaceBoardNumber(matchIndex, true, boardCount),
+        } as any);
       }
     }
   }

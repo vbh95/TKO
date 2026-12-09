@@ -343,8 +343,16 @@ export type TournamentSettings = {
   numberOfBoards?: number;
   numBoards?: number;
   enableThirdPlaceBracket?: boolean;
+  enableThirdAndFourthPlaceBracket?: boolean;
   enableBronzeMedalMatch?: boolean;
   bronzeMedalBestOf?: number;
+  thirdAndFourthPlaceBestOfByRound?: {
+    lastSixteen?: number;
+    quarterFinal?: number;
+    semiFinal?: number;
+    final?: number;
+  };
+  consolationPointsPolicy?: "legacy" | "v2";
   thirdPlaceBestOfByRound?: {
     quarterFinal?: number;
     semiFinal?: number;

@@ -18,6 +18,12 @@ import {
   getThirdPlaceProgressionUpdate,
   getThirdPlaceQualifierIds,
   getThirdPlaceSeedUpdates,
+  getFourthPlaceQualifierIds,
+  getGroupPlacementIds,
+  getThirdFourthPlaceBoard,
+  getThirdFourthPlaceByeProgressionUpdates,
+  getThirdFourthPlaceProgressionUpdate,
+  getThirdFourthPlaceSeedUpdates,
   getKnockoutProgressionUpdate,
   shouldCompleteTournament,
   usesThirdPlaceBoardSplit,
@@ -36,6 +42,12 @@ import {
 import { withBoardOperationLocks } from "./board-operation-lock";
 import { getTournamentLeaguePoints } from "./league-points";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
+import {
+  getThirdFourthPlaceRounds,
+  isConsolationRound,
+  isThirdFourthPlaceEligible,
+  isThirdFourthPlaceRound,
+} from "@shared/third-fourth-place-bracket";
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -150,18 +162,159 @@ async function repairTpBracket(
   return didRepair;
 }
 
+async function repairThirdFourthPlaceBracket(
+  tournamentId: number,
+  settings: TournamentSettings | undefined,
+): Promise<boolean> {
+  if (!settings?.enableThirdAndFourthPlaceBracket) return false;
+  const [allMatches, groupsList, playersList, memberships] = await Promise.all([
+    storage.getMatchesByTournamentId(tournamentId),
+    storage.getGroupsByTournamentId(tournamentId),
+    storage.getPlayersByTournamentId(tournamentId),
+    storage.getGroupMembershipsByTournamentId(tournamentId),
+  ]);
+  const groupMatches = allMatches.filter(match => match.stage === "GROUP");
+  const thirdFourthMatches = allMatches.filter(match =>
+    match.stage === "KNOCKOUT" && isThirdFourthPlaceRound(match.roundKey),
+  );
+  if (
+    groupMatches.length === 0 ||
+    thirdFourthMatches.length === 0 ||
+    groupsList.length < 2 ||
+    !groupMatches.every(match => match.status === "COMPLETED")
+  ) return false;
+
+  const pointsForWin = Number(settings.pointsForWin ?? 2);
+  const pointsForLoss = Number(settings.pointsForLoss ?? 0);
+  const groupStandingsByPlace = [1, 2, 3, 4].map(placement =>
+    getGroupPlacementIds(
+      groupsList,
+      memberships,
+      playersList,
+      groupMatches,
+      pointsForWin,
+      pointsForLoss,
+      placement,
+    ),
+  );
+  if (groupStandingsByPlace.some(placements => placements.length !== groupsList.length)) {
+    return false;
+  }
+  const groupStandings = groupsList.map((_, groupIndex) =>
+    groupStandingsByPlace.map(placements => placements[groupIndex]),
+  );
+  const playerRank = new Map<number, { groupIndex: number; position: number }>();
+  groupStandings.forEach((placements, groupIndex) =>
+    placements.forEach((playerId, position) =>
+      playerRank.set(playerId, { groupIndex, position }),
+    ),
+  );
+
+  const mainMatches = allMatches
+    .filter(match =>
+      match.stage === "KNOCKOUT" &&
+      !isConsolationRound(match.roundKey) &&
+      match.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+    )
+    .sort((a, b) => a.order - b.order);
+  const firstMainRound = mainMatches[0]?.roundKey;
+  const mainFirstMatches = mainMatches.filter(match => match.roundKey === firstMainRound);
+  if (!firstMainRound || mainFirstMatches.length === 0) return false;
+  const pairings = mainFirstMatches.map(match => {
+    const a = match.playerAId ? playerRank.get(match.playerAId) : undefined;
+    const b = match.playerBId ? playerRank.get(match.playerBId) : undefined;
+    return a
+      ? {
+          aGroupIdx: a.groupIndex,
+          aPos: a.position,
+          bGroupIdx: b?.groupIndex ?? -1,
+          bPos: b?.position ?? -1,
+        }
+      : null;
+  });
+  if (pairings.some(pairing => pairing === null)) return false;
+
+  let currentMatches = thirdFourthMatches.map(match => ({ ...match }));
+  let didRepair = false;
+  const seeds = getThirdFourthPlaceSeedUpdates(
+    currentMatches as any,
+    pairings as NonNullable<(typeof pairings)[number]>[],
+    groupStandings,
+  );
+  for (const seed of seeds) {
+    const current = currentMatches.find(match => match.id === seed.matchId);
+    if (!current || current.status === "IN_PROGRESS") continue;
+    if (current.status === "COMPLETED" && seed.updates.status !== "COMPLETED") continue;
+    const participantsChanged =
+      current.playerAId !== (seed.updates.playerAId ?? null) ||
+      current.playerBId !== (seed.updates.playerBId ?? null);
+    const byeNeedsCompletion = seed.updates.status === "COMPLETED" &&
+      (current.status !== "COMPLETED" || current.winnerId !== seed.updates.winnerId);
+    const byeHasBoard = seed.updates.status === "COMPLETED" && current.boardNumber != null;
+    if (!participantsChanged && !byeNeedsCompletion && !byeHasBoard) continue;
+    const updated = await storage.updateMatch(seed.matchId, seed.updates as any);
+    currentMatches = currentMatches.map(match =>
+      match.id === updated.id ? { ...match, ...updated } : match,
+    );
+    didRepair = true;
+  }
+
+  const byeSeedIds = seeds
+    .filter(seed => seed.updates.status === "COMPLETED")
+    .map(seed => seed.matchId);
+  const byeUpdates = getThirdFourthPlaceByeProgressionUpdates(
+    currentMatches as any,
+    byeSeedIds,
+  );
+  for (const progression of byeUpdates) {
+    const target = currentMatches.find(match => match.id === progression.matchId);
+    if (!target || target.status === "IN_PROGRESS" || target.status === "COMPLETED") continue;
+    const updated = await storage.updateMatch(progression.matchId, progression.updates as any);
+    currentMatches = currentMatches.map(match =>
+      match.id === updated.id ? { ...match, ...updated } : match,
+    );
+    didRepair = true;
+  }
+
+  const fullMatchList = allMatches.map(match =>
+    currentMatches.find(current => current.id === match.id) ?? match,
+  );
+  for (const match of currentMatches) {
+    if (match.boardNumber != null) continue;
+    if (match.status === "COMPLETED" && Boolean(match.playerAId) !== Boolean(match.playerBId)) {
+      continue;
+    }
+    const boardNumber = getDefaultMatchBoardNumber(
+      match as any,
+      fullMatchList as any,
+      groupsList,
+      settings,
+    );
+    if (!boardNumber) continue;
+    const updated = await storage.updateMatch(match.id, { boardNumber } as any);
+    currentMatches = currentMatches.map(current =>
+      current.id === updated.id ? { ...current, ...updated } : current,
+    );
+    didRepair = true;
+  }
+
+  return didRepair;
+}
+
 async function promoteGroupToKnockout(params: PromoteGroupParams) {
   const { tournamentId, completedGroupId, currentMatchId, currentMatchWinnerId, ptsWin, ptsLoss, shareToken, settings } = params;
   const enableTp = !!settings?.enableThirdPlaceBracket;
+  const enableT34 = !!settings?.enableThirdAndFourthPlaceBracket;
   const nbBoards = settings?.numberOfBoards || 0;
 
   const allMatches = await storage.getMatchesByTournamentId(tournamentId);
   const groupMatches = allMatches.filter(m => m.stage === 'GROUP');
   const knockoutMatches = allMatches.filter(m => m.stage === 'KNOCKOUT');
   const mainKoMatches = knockoutMatches.filter(m =>
-    !m.roundKey.startsWith('TP_') && m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+    !isConsolationRound(m.roundKey) && m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
   );
   const tpKoMatches = knockoutMatches.filter(m => m.roundKey.startsWith('TP_'));
+  const t34KoMatches = knockoutMatches.filter(m => isThirdFourthPlaceRound(m.roundKey));
   if (mainKoMatches.length === 0) return;
 
   const groupsList = await storage.getGroupsByTournamentId(tournamentId);
@@ -176,6 +329,10 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
   }
   const firstRoundKey = mainRoundKeys[0];
   const firstRoundMatches = mainSorted.filter(m => m.roundKey === firstRoundKey);
+  const t34FirstRoundKey = getThirdFourthPlaceRounds(groupsList.length * 2)[0]?.roundKey;
+  const t34FirstRoundMatches = t34KoMatches
+    .filter(match => match.roundKey === t34FirstRoundKey)
+    .sort((a, b) => a.order - b.order);
 
   const calcGroupStandings = (groupId: number) => {
     const memberPlayerIds = memberships.filter(gm => gm.groupId === groupId).map(gm => gm.playerId);
@@ -472,7 +629,14 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
       const finalPlayerAId = updates.playerAId ?? existingMatch.playerAId;
       const finalPlayerBId = updates.playerBId ?? existingMatch.playerBId;
       if (finalPlayerAId && finalPlayerBId && allGroupsDone && !(existingMatch as any).boardNumber) {
-        if (enableTp && hasValidBoardRotation) {
+        if (enableT34) {
+          updates.boardNumber = getThirdFourthPlaceBoard(
+            i,
+            false,
+            groupCount,
+            settings || {},
+          );
+        } else if (enableTp && hasValidBoardRotation) {
           if (splitThirdPlaceBoards) {
             const halfBoards = nbBoards / 2;
             updates.boardNumber = i < nbBoards
@@ -497,9 +661,43 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
     }
   }
 
+  if (enableT34 && t34FirstRoundMatches.length > 0) {
+    const settledStandings = groupsList.map(group =>
+      isGroupFullyComplete(group.id)
+        ? calcGroupStandings(group.id).map(player => player.id)
+        : [],
+    );
+    const t34SeedUpdates = getThirdFourthPlaceSeedUpdates(
+      t34KoMatches as any,
+      activePairings,
+      settledStandings,
+    );
+    for (const seed of t34SeedUpdates) {
+      const current = t34FirstRoundMatches.find(match => match.id === seed.matchId);
+      if (!current || current.status === "IN_PROGRESS") continue;
+      if (current.status === "COMPLETED" && seed.updates.status !== "COMPLETED") continue;
+      const isBye = seed.updates.status === "COMPLETED";
+      const participantChanged =
+        current.playerAId !== (seed.updates.playerAId ?? null) ||
+        current.playerBId !== (seed.updates.playerBId ?? null);
+      const byeNeedsRepair = isBye &&
+        (current.status !== "COMPLETED" ||
+          current.winnerId !== seed.updates.winnerId ||
+          current.boardNumber !== null);
+      if (!participantChanged && !byeNeedsRepair) continue;
+      const updated = await storage.updateMatch(seed.matchId, seed.updates as any);
+      const index = t34FirstRoundMatches.findIndex(match => match.id === updated.id);
+      if (index >= 0) t34FirstRoundMatches[index] = updated;
+      updatedQFIds.push(seed.matchId);
+    }
+  }
+
   // 3rd-place bracket: delegate to standalone helper to fill all TP_QF slots
   if (enableTp && tpKoMatches.length > 0 && allGroupsDone) {
     await repairTpBracket(tournamentId, settings);
+  }
+  if (enableT34 && t34KoMatches.length > 0 && allGroupsDone) {
+    await repairThirdFourthPlaceBracket(tournamentId, settings);
   }
 
   if (allGroupsDone) {
@@ -531,7 +729,14 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
       const m = refreshedFirst[i];
       if (m.status === 'PENDING' && m.playerAId && m.playerBId && !(m as any).boardNumber) {
         let assignedBoard: number;
-        if (enableTp && hasValidBoardRotation) {
+        if (enableT34) {
+          assignedBoard = getThirdFourthPlaceBoard(
+            i,
+            false,
+            groupCount,
+            settings || {},
+          );
+        } else if (enableTp && hasValidBoardRotation) {
           if (splitThirdPlaceBoards) {
             const halfBoards = nbBoards / 2;
             assignedBoard = i < nbBoards ? i + 1 : ((i - nbBoards) % halfBoards) + 1;
@@ -547,7 +752,11 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
     }
 
     let refreshedKnockouts = refreshed
-      .filter(m => m.stage === 'KNOCKOUT' && !m.roundKey.startsWith('TP_'))
+      .filter(m =>
+        m.stage === 'KNOCKOUT' &&
+        !isConsolationRound(m.roundKey) &&
+        m.roundKey !== BRONZE_MEDAL_ROUND_KEY,
+      )
       .sort((a: any, b: any) => a.order - b.order);
     const refreshedMainFirst = refreshedKnockouts.filter(m => m.roundKey === firstRoundKey);
     for (const byeMatch of refreshedMainFirst) {
@@ -578,8 +787,12 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
   }
 
   const totalBoards = enableTp && hasValidBoardRotation ? nbBoards : groupsList.length;
-  const scheduledMainMatches = (await storage.getMatchesByTournamentId(tournamentId))
-    .filter(m => m.stage === 'KNOCKOUT' && !m.roundKey.startsWith('TP_'))
+  const allForBoardSchedule = await storage.getMatchesByTournamentId(tournamentId);
+  const scheduledMainMatches = allForBoardSchedule
+    .filter(m =>
+      m.stage === 'KNOCKOUT' &&
+      !isConsolationRound(m.roundKey),
+    )
     .sort((a: any, b: any) => a.order - b.order);
   // Promotion/progression excludes BRONZE, but it still needs a scheduled board
   // so tablets can offer it before the already-assigned Main Final.
@@ -588,7 +801,9 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
     if (km.boardNumber) continue;
     const roundMatches = scheduledMainMatches.filter(m => m.roundKey === km.roundKey);
     const idx = roundMatches.findIndex(m => m.id === km.id);
-    const assignedBoard = (idx % totalBoards) + 1;
+    const assignedBoard = enableT34
+      ? getDefaultMatchBoardNumber(km as any, allForBoardSchedule as any, groupsList, settings)
+      : (idx % totalBoards) + 1;
     await storage.updateMatch(km.id, { boardNumber: assignedBoard } as any);
   }
 
@@ -1851,6 +2066,16 @@ export async function registerRoutes(
           matches = await storage.getMatchesByTournamentId(id);
         }
       }
+      const t34Enabled = !!tSettings?.enableThirdAndFourthPlaceBracket;
+      const t34NeedsRepair = t34Enabled && matches.some(m =>
+        m.stage === "KNOCKOUT" &&
+        isThirdFourthPlaceRound(m.roundKey) &&
+        !m.playerAId,
+      );
+      if (t34NeedsRepair) {
+        const repaired = await repairThirdFourthPlaceBracket(id, tSettings);
+        if (repaired) matches = await storage.getMatchesByTournamentId(id);
+      }
     } catch (err) {
       console.error('[TP repair] Failed to repair TP bracket on tournament load:', err);
     }
@@ -1897,6 +2122,38 @@ export async function registerRoutes(
         if (!everyGroupHasThirdPlaceCandidate) {
           return res.status(400).json({
             message: "Each group needs at least three players for the 3rd-place consolation bracket.",
+          });
+        }
+      }
+
+      if (
+        input.settings?.enableThirdPlaceBracket &&
+        input.settings?.enableThirdAndFourthPlaceBracket
+      ) {
+        return res.status(400).json({
+          message: "Only one consolation bracket can be enabled for a tournament.",
+        });
+      }
+
+      if (input.settings?.enableThirdAndFourthPlaceBracket) {
+        const groupCount = Number(input.settings.groupCount || 0);
+        if (!isThirdFourthPlaceEligible(
+          input.type,
+          input.playerNames.length,
+          groupCount,
+          Number(input.settings.promotedPerGroup ?? 2),
+        )) {
+          return res.status(400).json({
+            message: "The 3rd & 4th place bracket requires 2–8 groups with at least four players in every group and the top two players qualifying for the main knockout.",
+          });
+        }
+        const supportedBestOf = [1, 3, 5, 7, 9, 11];
+        const thirdFourthBestOf = input.settings.thirdAndFourthPlaceBestOfByRound;
+        if (thirdFourthBestOf && Object.values(thirdFourthBestOf).some(
+          value => value !== undefined && !supportedBestOf.includes(value),
+        )) {
+          return res.status(400).json({
+            message: "3rd & 4th place match lengths must use a supported Best of value.",
           });
         }
       }
@@ -2711,6 +2968,16 @@ export async function registerRoutes(
           if (repaired) {
             allMatches = await storage.getMatchesByTournamentId(tournamentId);
           }
+        }
+        const t34Enabled = !!tSettings?.enableThirdAndFourthPlaceBracket;
+        const t34NeedsRepair = t34Enabled && allMatches.some(m =>
+          m.stage === 'KNOCKOUT' &&
+          isThirdFourthPlaceRound(m.roundKey) &&
+          !m.playerAId,
+        );
+        if (t34NeedsRepair) {
+          const repaired = await repairThirdFourthPlaceBracket(tournamentId, tSettings);
+          if (repaired) allMatches = await storage.getMatchesByTournamentId(tournamentId);
         }
       } catch (err) {
         console.error('[TP repair] Failed to repair TP bracket on board-data load:', err);

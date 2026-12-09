@@ -1,3 +1,11 @@
+import {
+  THIRD_FOURTH_PLACE_PREFIX,
+  getThirdFourthPlaceBoardNumber,
+  getThirdFourthPlaceRounds,
+  isConsolationRound,
+  isThirdFourthPlaceRound,
+} from "@shared/third-fourth-place-bracket";
+
 export type ThirdPlaceBracketMatch = {
   id: number;
   stage?: string;
@@ -115,17 +123,32 @@ export function getThirdPlaceProgressionUpdate(
   return getKnockoutProgressionUpdate(matches, sourceMatchId, winnerId, true);
 }
 
+export function getThirdFourthPlaceProgressionUpdate(
+  matches: ThirdPlaceBracketMatch[],
+  sourceMatchId: number,
+  winnerId: number | null,
+): ThirdPlaceMatchUpdate | null {
+  return getKnockoutProgressionUpdate(
+    matches,
+    sourceMatchId,
+    winnerId,
+    true,
+    THIRD_FOURTH_PLACE_PREFIX,
+  );
+}
+
 export function getKnockoutProgressionUpdate(
   matches: ThirdPlaceBracketMatch[],
   sourceMatchId: number,
   winnerId: number | null,
   thirdPlaceBracket: boolean,
+  bracketPrefix?: string,
 ): ThirdPlaceMatchUpdate | null {
+  const prefix = bracketPrefix ?? (thirdPlaceBracket ? "TP_" : null);
   const sorted = matches
-    .filter(match =>
-      match.roundKey.startsWith("TP_") === thirdPlaceBracket &&
-      (thirdPlaceBracket || match.roundKey !== "BRONZE"),
-    )
+    .filter(match => prefix
+      ? match.roundKey.startsWith(prefix)
+      : !isConsolationRound(match.roundKey) && match.roundKey !== "BRONZE")
     .sort((a, b) => a.order - b.order);
   const source = sorted.find(match => match.id === sourceMatchId);
   if (!source) return null;
@@ -162,13 +185,34 @@ export function getThirdPlaceByeProgressionUpdates(
   matches: ThirdPlaceBracketMatch[],
   seededMatchIds: number[],
 ): ThirdPlaceMatchUpdate[] {
+  return getByeProgressionUpdates(matches, seededMatchIds, "TP_");
+}
+
+export function getThirdFourthPlaceByeProgressionUpdates(
+  matches: ThirdPlaceBracketMatch[],
+  seededMatchIds: number[],
+): ThirdPlaceMatchUpdate[] {
+  return getByeProgressionUpdates(matches, seededMatchIds, THIRD_FOURTH_PLACE_PREFIX);
+}
+
+function getByeProgressionUpdates(
+  matches: ThirdPlaceBracketMatch[],
+  seededMatchIds: number[],
+  bracketPrefix: string,
+): ThirdPlaceMatchUpdate[] {
   const localMatches = matches.map(match => ({ ...match }));
   const updates: ThirdPlaceMatchUpdate[] = [];
 
   for (const matchId of seededMatchIds) {
     const source = localMatches.find(match => match.id === matchId);
     if (!source?.winnerId || source.status !== "COMPLETED") continue;
-    const progression = getThirdPlaceProgressionUpdate(localMatches, matchId, source.winnerId);
+    const progression = getKnockoutProgressionUpdate(
+      localMatches,
+      matchId,
+      source.winnerId,
+      true,
+      bracketPrefix,
+    );
     if (!progression) continue;
     const target = localMatches.find(match => match.id === progression.matchId);
     if (!target) continue;
@@ -176,6 +220,72 @@ export function getThirdPlaceByeProgressionUpdates(
     updates.push(progression);
   }
   return updates;
+}
+
+export function getThirdFourthPlaceSeedUpdates(
+  matches: ThirdPlaceBracketMatch[],
+  pairings: Array<{
+    aGroupIdx: number;
+    aPos: number;
+    bGroupIdx: number;
+    bPos: number;
+  }>,
+  groupStandings: number[][],
+): ThirdPlaceMatchUpdate[] {
+  const sorted = matches
+    .filter(match => isThirdFourthPlaceRound(match.roundKey))
+    .sort((a, b) => a.order - b.order);
+  const firstRoundKey = getThirdFourthPlaceRounds(groupStandings.length * 2)[0]?.roundKey;
+  const firstRound = sorted.filter(match => match.roundKey === firstRoundKey);
+  const updates: ThirdPlaceMatchUpdate[] = [];
+
+  for (let i = 0; i < Math.min(firstRound.length, pairings.length); i++) {
+    const pairing = pairings[i];
+    const playerAId = groupStandings[pairing.aGroupIdx]?.[pairing.aPos + 2];
+    const playerBId = pairing.bGroupIdx >= 0
+      ? groupStandings[pairing.bGroupIdx]?.[pairing.bPos + 2]
+      : undefined;
+    if (playerAId === undefined) continue;
+    const isBye = pairing.bGroupIdx < 0;
+    if (!isBye && playerBId === undefined) continue;
+    updates.push({
+      matchId: firstRound[i].id,
+      updates: isBye
+        ? {
+            playerAId,
+            playerBId: null,
+            scoreA: 0,
+            scoreB: 0,
+            bestOf: 1,
+            winnerId: playerAId,
+            status: "COMPLETED",
+            boardNumber: null,
+          }
+        : {
+            playerAId,
+            playerBId,
+            scoreA: 0,
+            scoreB: 0,
+            winnerId: null,
+            status: "PENDING",
+          },
+    });
+  }
+  return updates;
+}
+
+export function getThirdFourthPlaceBoard(
+  matchIndex: number,
+  consolation: boolean,
+  groupCount: number,
+  settings: ThirdPlaceSettings,
+): number {
+  const boardCount = settings.groupScheduleMode === "board_rotation" &&
+    settings.numberOfBoards &&
+    groupCount === settings.numberOfBoards * 2
+    ? settings.numberOfBoards
+    : groupCount;
+  return getThirdFourthPlaceBoardNumber(matchIndex, consolation, boardCount);
 }
 
 export function usesThirdPlaceBoardSplit(
@@ -220,6 +330,46 @@ export function getThirdPlaceQualifierIds(
   pointsForWin: number,
   pointsForLoss: number,
 ): number[] {
+  return getGroupPlacementIds(
+    groups,
+    memberships,
+    players,
+    matches,
+    pointsForWin,
+    pointsForLoss,
+    3,
+  );
+}
+
+export function getFourthPlaceQualifierIds(
+  groups: ThirdPlaceGroup[],
+  memberships: ThirdPlaceMembership[],
+  players: ThirdPlacePlayer[],
+  matches: ThirdPlaceGroupMatch[],
+  pointsForWin: number,
+  pointsForLoss: number,
+): number[] {
+  return getGroupPlacementIds(
+    groups,
+    memberships,
+    players,
+    matches,
+    pointsForWin,
+    pointsForLoss,
+    4,
+  );
+}
+
+export function getGroupPlacementIds(
+  groups: ThirdPlaceGroup[],
+  memberships: ThirdPlaceMembership[],
+  players: ThirdPlacePlayer[],
+  matches: ThirdPlaceGroupMatch[],
+  pointsForWin: number,
+  pointsForLoss: number,
+  placement: number,
+): number[] {
+  if (!Number.isInteger(placement) || placement < 1) return [];
   const sortedGroups = [...groups].sort((a, b) => a.id - b.id);
   const qualifiers: number[] = [];
 
@@ -346,8 +496,8 @@ export function getThirdPlaceQualifierIds(
       i = j;
     }
 
-    const thirdPlaceId = standings[2]?.id;
-    if (thirdPlaceId !== undefined) qualifiers.push(thirdPlaceId);
+    const playerId = standings[placement - 1]?.id;
+    if (playerId !== undefined) qualifiers.push(playerId);
   }
   return qualifiers;
 }
@@ -356,6 +506,7 @@ export function shouldCompleteTournament(
   matches: Array<Pick<ThirdPlaceBracketMatch, "stage" | "roundKey" | "status">>,
   thirdPlaceEnabled: boolean,
   bronzeMedalEnabled = false,
+  thirdFourthPlaceEnabled = false,
 ): boolean {
   if (matches.length === 0) return false;
 
@@ -383,6 +534,18 @@ export function shouldCompleteTournament(
     if (
       thirdPlaceFinals.length === 0 ||
       !thirdPlaceFinals.every(match => match.status === "COMPLETED")
+    ) {
+      return false;
+    }
+  }
+
+  if (thirdFourthPlaceEnabled) {
+    const thirdFourthFinals = matches.filter(match =>
+      match.stage === "KNOCKOUT" && match.roundKey === `${THIRD_FOURTH_PLACE_PREFIX}F`,
+    );
+    if (
+      thirdFourthFinals.length === 0 ||
+      !thirdFourthFinals.every(match => match.status === "COMPLETED")
     ) {
       return false;
     }
