@@ -20,7 +20,12 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
+import {
+  formatKnockoutSlotLabel,
+  getGroupToKnockoutPairings,
+  isConsolationRound,
+  isThirdFourthPlaceRound,
+} from "@shared/third-fourth-place-bracket";
 
 interface LiveScoring {
   matchId: number;
@@ -111,12 +116,14 @@ function LegScoresContent({ legHistory, playerAName, playerBName }: { legHistory
   );
 }
 
-function CompletedMatchRow({ match, playerA, playerB, shareToken, scorerName }: {
+function CompletedMatchRow({ match, playerA, playerB, shareToken, scorerName, placeholderA, placeholderB }: {
   match: any;
   playerA: any;
   playerB: any;
   shareToken: string;
   scorerName?: string | null;
+  placeholderA?: string;
+  placeholderB?: string;
 }) {
   const [statsOpen, setStatsOpen] = useState(false);
   const [scoresOpen, setScoresOpen] = useState(false);
@@ -192,7 +199,7 @@ function CompletedMatchRow({ match, playerA, playerB, shareToken, scorerName }: 
             match.winnerId === match.playerAId && match.playerAId ? "text-green-600 dark:text-green-400 font-bold" : "text-foreground",
             !playerA && "text-muted-foreground/60 font-normal"
           )}>
-            {playerA?.name || (isBye ? "Bye" : "TBD")}
+            {playerA?.name || (isBye ? "Bye" : (placeholderA || "TBD"))}
           </span>
         </div>
 
@@ -217,7 +224,7 @@ function CompletedMatchRow({ match, playerA, playerB, shareToken, scorerName }: 
             match.winnerId === match.playerBId && match.playerBId ? "text-green-600 dark:text-green-400 font-bold" : "text-foreground",
             !playerB && "text-muted-foreground/60 font-normal"
           )}>
-            {playerB?.name || (isBye ? "Bye" : "TBD")}
+            {playerB?.name || (isBye ? "Bye" : (placeholderB || "TBD"))}
           </span>
         </div>
       </div>
@@ -307,7 +314,7 @@ function CompletedMatchRow({ match, playerA, playerB, shareToken, scorerName }: 
   );
 }
 
-function KnockoutMatchCard({ match, playerA, playerB, label, isCompleted, shareToken, hideScorer }: {
+function KnockoutMatchCard({ match, playerA, playerB, label, isCompleted, shareToken, hideScorer, placeholderA, placeholderB }: {
   match: any;
   playerA: any;
   playerB: any;
@@ -315,6 +322,8 @@ function KnockoutMatchCard({ match, playerA, playerB, label, isCompleted, shareT
   isCompleted: boolean;
   shareToken: string;
   hideScorer?: boolean;
+  placeholderA?: string;
+  placeholderB?: string;
 }) {
   const [statsOpen, setStatsOpen] = useState(false);
   const [scoresOpen, setScoresOpen] = useState(false);
@@ -405,7 +414,7 @@ function KnockoutMatchCard({ match, playerA, playerB, label, isCompleted, shareT
                 match.winnerId === match.playerAId && match.playerAId ? "text-green-600 dark:text-green-400" : "text-foreground",
                 !playerA && "text-muted-foreground/60 font-normal"
               )}>
-                {playerA?.name || "TBD"}
+                {playerA?.name || placeholderA || "TBD"}
               </p>
             </div>
             <div className="flex items-center gap-3 px-3">
@@ -419,16 +428,16 @@ function KnockoutMatchCard({ match, playerA, playerB, label, isCompleted, shareT
                 match.winnerId === match.playerBId && match.playerBId ? "text-green-600 dark:text-green-400" : "text-foreground",
                 !playerB && "text-muted-foreground/60 font-normal"
               )}>
-                {playerB?.name || "TBD"}
+                {playerB?.name || placeholderB || "TBD"}
               </p>
             </div>
           </div>
         ) : (
           <div className="flex-1 flex items-center justify-center text-center">
             <div className="text-xl font-bold flex items-center justify-center">
-              <span className={cn(!playerA && "text-muted-foreground/60 font-normal")}>{playerA?.name || "TBD"}</span>
+              <span className={cn(!playerA && "text-muted-foreground/60 font-normal")}>{playerA?.name || placeholderA || "TBD"}</span>
               <span className="text-muted-foreground text-sm uppercase font-medium tracking-wider mx-3">vs</span>
-              <span className={cn(!playerB && "text-muted-foreground/60 font-normal")}>{playerB?.name || "TBD"}</span>
+              <span className={cn(!playerB && "text-muted-foreground/60 font-normal")}>{playerB?.name || placeholderB || "TBD"}</span>
             </div>
           </div>
         )}
@@ -963,6 +972,85 @@ export default function PublicView() {
     const knockoutRounds = Array.from(new Set(mainKoMatches.map(m => m.roundKey))) as string[];
     knockoutRounds.sort((a, b) => (koOrder[a] || 0) - (koOrder[b] || 0));
 
+    const publicSlotLabels: Record<number, { a: string; b: string }> = (() => {
+      const labels: Record<number, { a: string; b: string }> = {};
+      const orderedGroups = [...groups].sort((a: any, b: any) => a.id - b.id);
+      if (orderedGroups.length === 0) return labels;
+
+      const tSettings = (tournament.settings as any) || {};
+      const buildBracketLabels = (
+        bracketMatches: any[],
+        orderMap: Record<string, number>,
+        roundNameFn: (rk: string) => string,
+        isConsolation: boolean,
+      ) => {
+        const sorted = [...bracketMatches]
+          .filter(m => m.roundKey !== 'BRONZE')
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        if (sorted.length === 0) return;
+        const rKeys = Array.from(new Set(sorted.map(m => m.roundKey))) as string[];
+        rKeys.sort((a, b) => (orderMap[a] || 0) - (orderMap[b] || 0));
+        const firstRound = sorted.filter(m => m.roundKey === rKeys[0]);
+        const refs: Record<number, string> = {};
+
+        if (isConsolation && !isThirdFourthPlaceRound(rKeys[0])) {
+          const fullCount = orderedGroups.length - firstRound.length;
+          firstRound.forEach((m, idx) => {
+            const isFull = idx < fullCount;
+            const grpA = orderedGroups[isFull ? idx * 2 : fullCount + idx];
+            const grpB = isFull ? orderedGroups[idx * 2 + 1] : undefined;
+            labels[m.id] = {
+              a: grpA ? `3rd ${grpA.name}` : 'TBD',
+              b: grpB ? `3rd ${grpB.name}` : 'Bye',
+            };
+            refs[m.id] = `${roundNameFn(rKeys[0])} ${idx + 1}`;
+          });
+        } else {
+          const pairings = getGroupToKnockoutPairings(
+            orderedGroups.length,
+            firstRound.length,
+            tSettings,
+          );
+          firstRound.forEach((m, idx) => {
+            const pairing = pairings[idx];
+            labels[m.id] = pairing
+              ? {
+                  a: formatKnockoutSlotLabel(orderedGroups[pairing.aGroupIdx]?.name, pairing.aPos, isConsolation),
+                  b: pairing.bGroupIdx < 0
+                    ? 'Bye'
+                    : formatKnockoutSlotLabel(orderedGroups[pairing.bGroupIdx]?.name, pairing.bPos, isConsolation),
+                }
+              : { a: 'TBD', b: 'TBD' };
+            refs[m.id] = `${roundNameFn(rKeys[0])} ${idx + 1}`;
+          });
+        }
+
+        for (let r = 1; r < rKeys.length; r++) {
+          const prev = sorted.filter(m => m.roundKey === rKeys[r - 1]);
+          const curr = sorted.filter(m => m.roundKey === rKeys[r]);
+          curr.forEach((m, idx) => {
+            const p1 = prev[idx * 2];
+            const p2 = prev[idx * 2 + 1];
+            labels[m.id] = {
+              a: p1 ? `Winner of ${refs[p1.id]}` : 'TBD',
+              b: p2 ? `Winner of ${refs[p2.id]}` : 'TBD',
+            };
+            refs[m.id] = (rKeys[r] === 'F' || rKeys[r] === 'TP_F' || rKeys[r] === 'T34_F')
+              ? (isConsolation ? 'Consolation Final' : 'Final')
+              : `${roundNameFn(rKeys[r])} ${idx + 1}`;
+          });
+        }
+      };
+
+      buildBracketLabels(mainKoMatches, koOrder, getRoundDisplayName, false);
+      buildBracketLabels(tpKoMatches, tpKoOrder, rk => tpRoundNames[rk] || rk, true);
+      const bronze = mainKoMatches.find(m => m.roundKey === 'BRONZE');
+      if (bronze) {
+        labels[bronze.id] = { a: 'Loser of Semi Final 1', b: 'Loser of Semi Final 2' };
+      }
+      return labels;
+    })();
+
   const hasGroupMatches = groupStageMatches.length > 0;
   const showGroupSlots = hasGroupMatches && !groupsFinished && groupSlots.length > 0;
   const showKnockoutSection = groupsFinished && (mainKnockoutCards.length > 0 || tpKnockoutCards.length > 0);
@@ -1251,6 +1339,7 @@ export default function PublicView() {
                     if (isLive) {
                       return <LiveMatchCard key={match!.id} match={match!} ls={ls} playerA={playerA} playerB={playerB} headerLabel={label} hideScorer={hideScorer} />;
                     }
+                    const slotLabel = publicSlotLabels[match!.id];
                     return (
                       <KnockoutMatchCard
                         key={match!.id}
@@ -1261,6 +1350,8 @@ export default function PublicView() {
                         isCompleted={isCompleted}
                         shareToken={shareToken || ''}
                         hideScorer={hideScorer}
+                        placeholderA={slotLabel?.a}
+                        placeholderB={slotLabel?.b}
                       />
                     );
                   })}
@@ -1390,6 +1481,7 @@ export default function PublicView() {
                         const playerA = hideNames ? null : getPlayer(match.playerAId);
                         const playerB = hideNames ? null : getPlayer(match.playerBId);
                         const hideScorer = isKnockout && !groupsFinished;
+                        const slotLabel = publicSlotLabels[match.id];
                         return (
                           <CompletedMatchRow
                             key={match.id}
@@ -1398,6 +1490,8 @@ export default function PublicView() {
                             playerB={playerB}
                             shareToken={shareToken || ''}
                             scorerName={hideScorer ? null : (match.scorerName || null)}
+                            placeholderA={slotLabel?.a}
+                            placeholderB={slotLabel?.b}
                           />
                         );
                       })}
@@ -1559,6 +1653,7 @@ export default function PublicView() {
                       {roundMatches.map((match) => {
                         const playerA = getPlayer(match.playerAId);
                         const playerB = getPlayer(match.playerBId);
+                        const slotLabel = publicSlotLabels[match.id];
                         return (
                           <CompletedMatchRow
                             key={match.id}
@@ -1567,6 +1662,8 @@ export default function PublicView() {
                             playerB={playerB}
                             shareToken={shareToken || ''}
                             scorerName={match.scorerName || null}
+                            placeholderA={slotLabel?.a}
+                            placeholderB={slotLabel?.b}
                           />
                         );
                       })}

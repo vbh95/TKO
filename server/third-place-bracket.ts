@@ -245,30 +245,35 @@ export function getThirdFourthPlaceSeedUpdates(
     const playerBId = pairing.bGroupIdx >= 0
       ? groupStandings[pairing.bGroupIdx]?.[pairing.bPos + 2]
       : undefined;
-    if (playerAId === undefined) continue;
     const isBye = pairing.bGroupIdx < 0;
-    if (!isBye && playerBId === undefined) continue;
+    if (isBye) {
+      if (playerAId === undefined) continue;
+      updates.push({
+        matchId: firstRound[i].id,
+        updates: {
+          playerAId,
+          playerBId: null,
+          scoreA: 0,
+          scoreB: 0,
+          bestOf: 1,
+          winnerId: playerAId,
+          status: "COMPLETED",
+          boardNumber: null,
+        },
+      });
+      continue;
+    }
+    if (playerAId === undefined && playerBId === undefined) continue;
     updates.push({
       matchId: firstRound[i].id,
-      updates: isBye
-        ? {
-            playerAId,
-            playerBId: null,
-            scoreA: 0,
-            scoreB: 0,
-            bestOf: 1,
-            winnerId: playerAId,
-            status: "COMPLETED",
-            boardNumber: null,
-          }
-        : {
-            playerAId,
-            playerBId,
-            scoreA: 0,
-            scoreB: 0,
-            winnerId: null,
-            status: "PENDING",
-          },
+      updates: {
+        playerAId: playerAId ?? null,
+        playerBId: playerBId ?? null,
+        scoreA: 0,
+        scoreB: 0,
+        winnerId: null,
+        status: "PENDING",
+      },
     });
   }
   return updates;

@@ -4,7 +4,12 @@ import { QRCodeSVG } from "qrcode.react";
 import { useTournament, useTournamentShare, useBulkUpdatePlayers, useDeleteTournament } from "@/hooks/use-tournaments";
 import { useUser } from "@/hooks/use-auth";
 import { calcStandings } from "@/lib/standings";
-import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
+import {
+  formatKnockoutSlotLabel,
+  getGroupToKnockoutPairings,
+  isConsolationRound,
+  isThirdFourthPlaceRound,
+} from "@shared/third-fourth-place-bracket";
 import { LayoutShell } from "@/components/layout-shell";
 import { MatchScoreInput } from "@/components/match-score-input";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -693,48 +698,22 @@ export default function TournamentDetail() {
 
     const firstRoundKey = roundKeys[0];
     const firstRoundMatches = sorted.filter((m: any) => m.roundKey === firstRoundKey);
-
-    const groupCount = groups.length;
-    const pairings: { a: string; b: string }[] = [];
-
-    const isSeeded = !!settings?.seeded;
-    const isBoardRotation = settings?.groupScheduleMode === 'board_rotation';
-
-    if (isSeeded && isBoardRotation && groupCount === 8) {
-      // Mirror pairings: A1 vs H2, B1 vs G2, C1 vs F2, D1 vs E2,
-      //                  E1 vs D2, F1 vs C2, G1 vs B2, H1 vs A2
-      for (let i = 0; i < 8; i++) {
-        const oppIdx = 7 - i;
-        pairings.push({ a: `1st ${groups[i].name}`, b: `2nd ${groups[oppIdx].name}` });
-      }
-    } else if (groupCount === 4) {
-      // QF1: 1st Group A vs 2nd Group B
-      pairings.push({ a: `1st ${groups[0].name}`, b: `2nd ${groups[1].name}` });
-      // QF2: 2nd Group C vs 1st Group D
-      pairings.push({ a: `2nd ${groups[2].name}`, b: `1st ${groups[3].name}` });
-      // QF3: 1st Group C vs 2nd Group D
-      pairings.push({ a: `1st ${groups[2].name}`, b: `2nd ${groups[3].name}` });
-      // QF4: 2nd Group A vs 1st Group B
-      pairings.push({ a: `2nd ${groups[0].name}`, b: `1st ${groups[1].name}` });
-    } else {
-      for (let i = 0; i < groupCount; i += 2) {
-        const oppIdx = i + 1;
-        if (oppIdx < groupCount) {
-          pairings.push(
-            { a: `1st ${groups[i].name}`, b: `2nd ${groups[oppIdx].name}` },
-            { a: `2nd ${groups[i].name}`, b: `1st ${groups[oppIdx].name}` },
-          );
-        } else {
-          pairings.push(
-            { a: `1st ${groups[i].name}`, b: `2nd ${groups[i].name}` },
-          );
-        }
-      }
-    }
+    const orderedGroups = [...groups].sort((a: any, b: any) => a.id - b.id);
+    const slotPairings = getGroupToKnockoutPairings(
+      orderedGroups.length,
+      firstRoundMatches.length,
+      settings,
+    );
 
     firstRoundMatches.forEach((match: any, idx: number) => {
-      labels[match.id] = idx < pairings.length
-        ? pairings[idx]
+      const pairing = slotPairings[idx];
+      labels[match.id] = pairing
+        ? {
+            a: formatKnockoutSlotLabel(orderedGroups[pairing.aGroupIdx]?.name, pairing.aPos, false),
+            b: pairing.bGroupIdx < 0
+              ? 'Bye'
+              : formatKnockoutSlotLabel(orderedGroups[pairing.bGroupIdx]?.name, pairing.bPos, false),
+          }
         : { a: 'TBD', b: 'TBD' };
       matchRefs[match.id] = `${getRoundDisplayName(firstRoundKey)} ${idx + 1}`;
     });
@@ -799,17 +778,26 @@ export default function TournamentDetail() {
     if (!tpFirstRound || groups.length === 0) return labels;
     const matchRefs: Record<number, string> = {};
     const isT34 = isThirdFourthPlaceRound(tpFirstRound.roundKey);
-    const fullMatches = groups.length - tpFirstRound.matches.length;
+    const orderedGroups = [...groups].sort((a: any, b: any) => a.id - b.id);
+    const t34Pairings = isT34
+      ? getGroupToKnockoutPairings(orderedGroups.length, tpFirstRound.matches.length, settings)
+      : [];
+    const fullMatches = orderedGroups.length - tpFirstRound.matches.length;
     tpFirstRound.matches.forEach((match: any, idx: number) => {
       if (isT34) {
-        labels[match.id] = {
-          a: match.playerAId ? getPlayer(match.playerAId)?.name || 'TBD' : '3rd/4th Place',
-          b: match.status === 'COMPLETED' && !match.playerBId ? 'Bye' : (match.playerBId ? getPlayer(match.playerBId)?.name || 'TBD' : '3rd/4th Place'),
-        };
+        const pairing = t34Pairings[idx];
+        labels[match.id] = pairing
+          ? {
+              a: formatKnockoutSlotLabel(orderedGroups[pairing.aGroupIdx]?.name, pairing.aPos, true),
+              b: pairing.bGroupIdx < 0
+                ? 'Bye'
+                : formatKnockoutSlotLabel(orderedGroups[pairing.bGroupIdx]?.name, pairing.bPos, true),
+            }
+          : { a: 'TBD', b: 'TBD' };
       } else {
         const isFullMatch = idx < fullMatches;
-        const grpA = groups[isFullMatch ? idx * 2 : fullMatches + idx];
-        const grpB = isFullMatch ? groups[idx * 2 + 1] : undefined;
+        const grpA = orderedGroups[isFullMatch ? idx * 2 : fullMatches + idx];
+        const grpB = isFullMatch ? orderedGroups[idx * 2 + 1] : undefined;
         labels[match.id] = {
           a: grpA ? `3rd ${grpA.name}` : 'TBD',
           b: grpB ? `3rd ${grpB.name}` : 'Bye',

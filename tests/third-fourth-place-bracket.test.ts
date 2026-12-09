@@ -4,6 +4,8 @@ import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { api } from "../shared/routes";
 import {
+  formatKnockoutSlotLabel,
+  getGroupToKnockoutPairings,
   getThirdFourthPlaceBoardNumber,
   getThirdFourthPlaceRounds,
   isThirdFourthPlaceEligible,
@@ -636,4 +638,138 @@ test("historical legacy consolation tournament in a league retains original poin
     hasConsolationPoints: true,
     hasHistoricalLegacyTournaments: true,
   });
+});
+
+test("progressive group completion populates 3rd & 4th place qualifiers immediately as each group finishes (including out-of-order and partial recovery)", async () => {
+  const { rows, request } = await harness();
+  const createRes = await request("post", api.tournaments.create.path, {
+    name: "Progressive 4-Group Test",
+    type: "MULTI_STAGE",
+    randomize: false,
+    playerNames: Array.from({ length: 24 }, (_, i) => `P${String(i + 1).padStart(2, "0")}`),
+    settings: {
+      groupCount: 4,
+      groupBestOf: 3,
+      promotedPerGroup: 2,
+      seeded: true,
+      enableThirdAndFourthPlaceBracket: true,
+    },
+  });
+  const tournamentId = createRes.data.id;
+  const groups = rows.groups.filter(g => g.tournamentId === tournamentId).sort((a, b) => a.id - b.id);
+  const completeGroup = async (groupId: number, viaScorer = false, boardNumber = 1) => {
+    const gms = rows.matches.filter(m => m.tournamentId === tournamentId && m.groupId === groupId);
+    for (const m of gms) {
+      const aWins = m.playerAId < m.playerBId;
+      if (viaScorer) {
+        await request("post", "/api/scorer/matches/:matchId/start", {}, { matchId: `${m.id}` }, { tournamentId, boardNumber });
+        await request("put", "/api/scorer/matches/:matchId", {
+          scoreA: aWins ? 2 : 0,
+          scoreB: aWins ? 0 : 2,
+        }, { matchId: `${m.id}` }, { tournamentId, boardNumber });
+      } else {
+        await request("put", api.matches.update.path, {
+          scoreA: aWins ? 2 : 0,
+          scoreB: aWins ? 0 : 2,
+          winnerId: aWins ? m.playerAId : m.playerBId,
+        }, { id: `${m.id}` });
+      }
+    }
+  };
+
+  // Complete ONLY Group A (while Groups B, C, D remain unfinished)
+  await completeGroup(groups[0].id, false);
+
+  const mainQFsAfterA = rows.matches
+    .filter(m => m.tournamentId === tournamentId && m.roundKey === "QF")
+    .sort((a, b) => a.order - b.order);
+  const t34QFsAfterA = rows.matches
+    .filter(m => m.tournamentId === tournamentId && m.roundKey === "T34_QF")
+    .sort((a, b) => a.order - b.order);
+
+  // Main QF1 has 1st Group A, Main QF4 has 2nd Group A; unfinished Group B/C/D slots stay null
+  assert.ok(mainQFsAfterA[0].playerAId !== null && mainQFsAfterA[0].playerBId === null);
+  assert.ok(mainQFsAfterA[3].playerAId !== null && mainQFsAfterA[3].playerBId === null);
+  assert.equal(mainQFsAfterA[1].playerAId, null);
+  assert.equal(mainQFsAfterA[2].playerAId, null);
+
+  // Consolation T34_QF1 IMMEDIATELY has 3rd Group A, T34_QF4 IMMEDIATELY has 4th Group A
+  assert.ok(t34QFsAfterA[0].playerAId !== null && t34QFsAfterA[0].playerBId === null, "3rd Group A populated immediately");
+  assert.ok(t34QFsAfterA[3].playerAId !== null && t34QFsAfterA[3].playerBId === null, "4th Group A populated immediately");
+  assert.equal(t34QFsAfterA[1].playerAId, null, "unfinished Group C remains null");
+  assert.equal(t34QFsAfterA[2].playerAId, null, "unfinished Group C/D remains null");
+  assert.notEqual(t34QFsAfterA[0].playerAId, mainQFsAfterA[0].playerAId);
+  assert.notEqual(t34QFsAfterA[3].playerAId, mainQFsAfterA[3].playerAId);
+
+  // Simulate Tournament 460 broken state (wipe T34_QF slots) and verify GET /api/tournaments/:id recovers them idempotently
+  const expectedA3 = t34QFsAfterA[0].playerAId;
+  const expectedA4 = t34QFsAfterA[3].playerAId;
+  t34QFsAfterA[0].playerAId = null;
+  t34QFsAfterA[3].playerAId = null;
+  const recovered = await request("get", api.tournaments.get.path, {}, { id: `${tournamentId}` });
+  const recoveredT34 = recovered.data.matches
+    .filter((m: any) => m.roundKey === "T34_QF")
+    .sort((a: any, b: any) => a.order - b.order);
+  assert.equal(recoveredT34[0].playerAId, expectedA3, "partial recovery restores 3rd Group A");
+  assert.equal(recoveredT34[3].playerAId, expectedA4, "partial recovery restores 4th Group A");
+  assert.equal(recoveredT34[0].boardNumber, 3, "board assignment preserved");
+  assert.equal(recoveredT34[3].boardNumber, 4, "board assignment preserved");
+
+  // Complete remaining groups out of order: Group D via scorer tablet, then Group B, then Group C
+  await completeGroup(groups[3].id, true, 4);
+  const t34AfterD = rows.matches
+    .filter(m => m.tournamentId === tournamentId && m.roundKey === "T34_QF")
+    .sort((a, b) => a.order - b.order);
+  assert.ok(t34AfterD[1].playerBId !== null && t34AfterD[1].playerAId === null, "4th Group D populated via scorer while Group C pending");
+  assert.ok(t34AfterD[2].playerBId !== null && t34AfterD[2].playerAId === null, "3rd Group D populated via scorer while Group C pending");
+
+  await completeGroup(groups[1].id, false);
+  await completeGroup(groups[2].id, false);
+  const t34All = rows.matches
+    .filter(m => m.tournamentId === tournamentId && m.roundKey === "T34_QF")
+    .sort((a, b) => a.order - b.order);
+  assert.ok(t34All.every(m => m.playerAId !== null && m.playerBId !== null), "all 8 consolation qualifiers populated");
+  const allMainIds = new Set(mainQFsAfterA.map(m => rows.matches.find(x => x.id === m.id)).flatMap(m => [m.playerAId, m.playerBId]));
+  const allT34Ids = new Set(t34All.flatMap(m => [m.playerAId, m.playerBId]));
+  assert.equal(allMainIds.size, 8);
+  assert.equal(allT34Ids.size, 8);
+  for (const id of allMainIds) assert.equal(allT34Ids.has(id), false);
+});
+
+test("consolation placeholder labels mirror main knockout pairings for 2–8 groups", () => {
+  const names = ["Group A", "Group B", "Group C", "Group D", "Group E", "Group F", "Group G", "Group H"];
+
+  // Unseeded 4-group pairings: QF1 A1vB2, QF2 C2vD1, QF3 C1vD2, QF4 A2vB1 -> mirrored 3rd/4th
+  const unseeded4 = getGroupToKnockoutPairings(4, 4, { seeded: false });
+  assert.deepEqual(
+    unseeded4.map(p => [
+      formatKnockoutSlotLabel(names[p.aGroupIdx], p.aPos, true),
+      formatKnockoutSlotLabel(names[p.bGroupIdx], p.bPos, true),
+    ]),
+    [
+      ["3rd Group A", "4th Group B"],
+      ["4th Group C", "3rd Group D"],
+      ["3rd Group C", "4th Group D"],
+      ["4th Group A", "3rd Group B"],
+    ],
+  );
+
+  // Seeded 4-group pairings: QF1 A1vB2, QF2 C1vD2, QF3 C2vD1, QF4 A2vB1 -> mirrored 3rd/4th
+  const seeded4 = getGroupToKnockoutPairings(4, 4, { seeded: true });
+  assert.deepEqual(
+    seeded4.map(p => [
+      formatKnockoutSlotLabel(names[p.aGroupIdx], p.aPos, true),
+      formatKnockoutSlotLabel(names[p.bGroupIdx], p.bPos, true),
+    ]),
+    [
+      ["3rd Group A", "4th Group B"],
+      ["3rd Group C", "4th Group D"],
+      ["4th Group C", "3rd Group D"],
+      ["4th Group A", "3rd Group B"],
+    ],
+  );
+
+  // 3-group pairings include exact Bye slots
+  const groups3 = getGroupToKnockoutPairings(3, 4, { seeded: true });
+  assert.equal(groups3.filter(p => p.bGroupIdx < 0).length, 2, "3-group QF has 2 bye slots");
 });

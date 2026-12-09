@@ -43,6 +43,7 @@ import { withBoardOperationLocks } from "./board-operation-lock";
 import { getTournamentLeaguePoints } from "./league-points";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
 import {
+  getGroupToKnockoutPairings,
   getThirdFourthPlaceRounds,
   isConsolationRound,
   isThirdFourthPlaceEligible,
@@ -180,15 +181,21 @@ async function repairThirdFourthPlaceBracket(
   if (
     groupMatches.length === 0 ||
     thirdFourthMatches.length === 0 ||
-    groupsList.length < 2 ||
-    !groupMatches.every(match => match.status === "COMPLETED")
+    groupsList.length < 2
   ) return false;
+
+  const sortedGroups = [...groupsList].sort((a, b) => a.id - b.id);
+  const completedGroupFlags = sortedGroups.map(group => {
+    const matchesForGroup = groupMatches.filter(match => match.groupId === group.id);
+    return matchesForGroup.length > 0 && matchesForGroup.every(match => match.status === "COMPLETED");
+  });
+  if (!completedGroupFlags.some(Boolean)) return false;
 
   const pointsForWin = Number(settings.pointsForWin ?? 2);
   const pointsForLoss = Number(settings.pointsForLoss ?? 0);
   const groupStandingsByPlace = [1, 2, 3, 4].map(placement =>
     getGroupPlacementIds(
-      groupsList,
+      sortedGroups,
       memberships,
       playersList,
       groupMatches,
@@ -197,48 +204,29 @@ async function repairThirdFourthPlaceBracket(
       placement,
     ),
   );
-  if (groupStandingsByPlace.some(placements => placements.length !== groupsList.length)) {
-    return false;
-  }
-  const groupStandings = groupsList.map((_, groupIndex) =>
-    groupStandingsByPlace.map(placements => placements[groupIndex]),
-  );
-  const playerRank = new Map<number, { groupIndex: number; position: number }>();
-  groupStandings.forEach((placements, groupIndex) =>
-    placements.forEach((playerId, position) =>
-      playerRank.set(playerId, { groupIndex, position }),
-    ),
+  const groupStandings = sortedGroups.map((_, groupIndex) =>
+    completedGroupFlags[groupIndex]
+      ? groupStandingsByPlace.map(placements => placements[groupIndex]).filter((id): id is number => id !== undefined)
+      : [],
   );
 
-  const mainMatches = allMatches
-    .filter(match =>
-      match.stage === "KNOCKOUT" &&
-      !isConsolationRound(match.roundKey) &&
-      match.roundKey !== BRONZE_MEDAL_ROUND_KEY,
-    )
-    .sort((a, b) => a.order - b.order);
-  const firstMainRound = mainMatches[0]?.roundKey;
-  const mainFirstMatches = mainMatches.filter(match => match.roundKey === firstMainRound);
-  if (!firstMainRound || mainFirstMatches.length === 0) return false;
-  const pairings = mainFirstMatches.map(match => {
-    const a = match.playerAId ? playerRank.get(match.playerAId) : undefined;
-    const b = match.playerBId ? playerRank.get(match.playerBId) : undefined;
-    return a
-      ? {
-          aGroupIdx: a.groupIndex,
-          aPos: a.position,
-          bGroupIdx: b?.groupIndex ?? -1,
-          bPos: b?.position ?? -1,
-        }
-      : null;
-  });
-  if (pairings.some(pairing => pairing === null)) return false;
+  const sortedT34 = [...thirdFourthMatches].sort((a, b) => a.order - b.order);
+  const firstT34Round = sortedT34[0]?.roundKey;
+  const firstT34Matches = sortedT34.filter(match => match.roundKey === firstT34Round);
+  if (!firstT34Round || firstT34Matches.length === 0) return false;
+
+  const pairings = getGroupToKnockoutPairings(
+    sortedGroups.length,
+    firstT34Matches.length,
+    settings,
+  );
+  if (pairings.length === 0) return false;
 
   let currentMatches = thirdFourthMatches.map(match => ({ ...match }));
   let didRepair = false;
   const seeds = getThirdFourthPlaceSeedUpdates(
     currentMatches as any,
-    pairings as NonNullable<(typeof pairings)[number]>[],
+    pairings,
     groupStandings,
   );
   for (const seed of seeds) {
@@ -287,7 +275,7 @@ async function repairThirdFourthPlaceBracket(
     const boardNumber = getDefaultMatchBoardNumber(
       match as any,
       fullMatchList as any,
-      groupsList.length,
+      sortedGroups.length,
       settings,
     );
     if (!boardNumber) continue;
@@ -456,110 +444,11 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
     groupCount === nbBoards * 2;
   const splitThirdPlaceBoards = enableTp &&
     usesThirdPlaceBoardSplit(groupCount, settings || {});
-  type Pairing = { aGroupIdx: number; aPos: number; bGroupIdx: number; bPos: number };
-  const pairings: Pairing[] = [];
-  
-  if (groupCount === 4) {
-    pairings.push({ aGroupIdx: 0, aPos: 0, bGroupIdx: 1, bPos: 1 });
-    pairings.push({ aGroupIdx: 2, aPos: 1, bGroupIdx: 3, bPos: 0 });
-    pairings.push({ aGroupIdx: 2, aPos: 0, bGroupIdx: 3, bPos: 1 });
-    pairings.push({ aGroupIdx: 0, aPos: 1, bGroupIdx: 1, bPos: 0 });
-  } else {
-    for (let i = 0; i < groupCount; i += 2) {
-      const oppIdx = i + 1;
-      if (oppIdx < groupCount) {
-        pairings.push(
-          { aGroupIdx: i, aPos: 0, bGroupIdx: oppIdx, bPos: 1 },
-          { aGroupIdx: i, aPos: 1, bGroupIdx: oppIdx, bPos: 0 },
-        );
-      } else {
-        pairings.push(
-          { aGroupIdx: i, aPos: 0, bGroupIdx: i, bPos: 1 },
-        );
-      }
-    }
-  }
-
-  // For full-bracket seeding, build a reordered pairings array so that same-group
-  // qualifiers are placed in opposite halves of the entire bracket tree and can only
-  // meet in the final. The cross-pairing (1st vs 2nd of adjacent group) is preserved;
-  // only the MATCH POSITIONS are rearranged.
-  //
-  // Strategy: the pairings array is built in group-pair clusters of 2 (or 1 for the odd
-  // last group). For full-bracket seeding, cluster k's "first" match (aPos=0) goes to
-  // bracket position k (top half), and cluster k's "second" match (aPos=1) goes to
-  // bracket position (totalMatches-1-k) (bottom half, mirrored). This guarantees that
-  // any two players from the same group end up in opposite halves.
-  const seededPairings: Pairing[] = (() => {
-    if (!settings?.seeded) return pairings;
-    // Special case: seeded + board_rotation + 8 groups + 2 qualifiers per group → R16.
-    // Use cross-table mirror pairings: A1 vs H2, B1 vs G2, …, H1 vs A2.
-    if (
-      groupCount === 8 &&
-      settings.groupScheduleMode === 'board_rotation' &&
-      (settings.promotedPerGroup ?? 2) === 2
-    ) {
-      return [
-        { aGroupIdx: 0, aPos: 0, bGroupIdx: 7, bPos: 1 }, // A1 vs H2
-        { aGroupIdx: 1, aPos: 0, bGroupIdx: 6, bPos: 1 }, // B1 vs G2
-        { aGroupIdx: 2, aPos: 0, bGroupIdx: 5, bPos: 1 }, // C1 vs F2
-        { aGroupIdx: 3, aPos: 0, bGroupIdx: 4, bPos: 1 }, // D1 vs E2
-        { aGroupIdx: 4, aPos: 0, bGroupIdx: 3, bPos: 1 }, // E1 vs D2
-        { aGroupIdx: 5, aPos: 0, bGroupIdx: 2, bPos: 1 }, // F1 vs C2
-        { aGroupIdx: 6, aPos: 0, bGroupIdx: 1, bPos: 1 }, // G1 vs B2
-        { aGroupIdx: 7, aPos: 0, bGroupIdx: 0, bPos: 1 }, // H1 vs A2
-      ];
-    }
-    // Collect clusters: each cluster is [firstMatch, secondMatch?]
-    type Cluster = [Pairing] | [Pairing, Pairing];
-    const clusters: Cluster[] = [];
-    for (let i = 0; i < groupCount; i += 2) {
-      const oppIdx = i + 1;
-      if (oppIdx < groupCount) {
-        clusters.push([
-          { aGroupIdx: i, aPos: 0, bGroupIdx: oppIdx, bPos: 1 },
-          { aGroupIdx: i, aPos: 1, bGroupIdx: oppIdx, bPos: 0 },
-        ]);
-      } else {
-        clusters.push([{ aGroupIdx: i, aPos: 0, bGroupIdx: i, bPos: 1 }]);
-      }
-    }
-    // Build ordered list: put all "first" matches in top half in order,
-    // then "second" matches in bottom half in reverse order.
-    const firstMatches = clusters.map(c => c[0]);
-    const secondMatches = clusters.filter((c): c is [Pairing, Pairing] => c.length === 2).map(c => c[1]).reverse();
-    return [...firstMatches, ...secondMatches];
-  })();
-
-  const promotedPerGroup = settings?.promotedPerGroup ?? 2;
-  const mainQualifierCount = groupCount * promotedPerGroup;
-  const hasMainBracketByes = mainQualifierCount < firstRoundMatches.length * 2;
-  let activePairings: Pairing[];
-  if (hasMainBracketByes) {
-    const fullMatchCount = mainQualifierCount - firstRoundMatches.length;
-    const fullPairings = pairings.slice(0, fullMatchCount);
-    const placedQualifiers = new Set<string>();
-    for (const pairing of fullPairings) {
-      placedQualifiers.add(`${pairing.aGroupIdx}:${pairing.aPos}`);
-      placedQualifiers.add(`${pairing.bGroupIdx}:${pairing.bPos}`);
-    }
-    const byePairings: Pairing[] = [];
-    for (let groupIdx = 0; groupIdx < groupCount; groupIdx++) {
-      for (let position = 0; position < promotedPerGroup; position++) {
-        if (!placedQualifiers.has(`${groupIdx}:${position}`)) {
-          byePairings.push({
-            aGroupIdx: groupIdx,
-            aPos: position,
-            bGroupIdx: -1,
-            bPos: -1,
-          });
-        }
-      }
-    }
-    activePairings = [...fullPairings, ...byePairings].slice(0, firstRoundMatches.length);
-  } else {
-    activePairings = settings?.seeded ? seededPairings : pairings;
-  }
+  const activePairings = getGroupToKnockoutPairings(
+    groupCount,
+    firstRoundMatches.length,
+    settings,
+  );
 
   const groupComplete = isGroupFullyComplete(completedGroupId);
 
@@ -713,7 +602,26 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
       const updated = await storage.updateMatch(seed.matchId, seed.updates as any);
       const index = t34FirstRoundMatches.findIndex(match => match.id === updated.id);
       if (index >= 0) t34FirstRoundMatches[index] = updated;
+      const allIndex = t34KoMatches.findIndex(match => match.id === updated.id);
+      if (allIndex >= 0) t34KoMatches[allIndex] = updated;
       updatedQFIds.push(seed.matchId);
+    }
+    const byeSeedIds = t34SeedUpdates
+      .filter(seed => seed.updates.status === "COMPLETED")
+      .map(seed => seed.matchId);
+    if (byeSeedIds.length > 0) {
+      const byeProgressions = getThirdFourthPlaceByeProgressionUpdates(
+        t34KoMatches as any,
+        byeSeedIds,
+      );
+      for (const progression of byeProgressions) {
+        const target = t34KoMatches.find(match => match.id === progression.matchId);
+        if (!target || target.status === "IN_PROGRESS" || target.status === "COMPLETED") continue;
+        const updated = await storage.updateMatch(progression.matchId, progression.updates as any);
+        const allIndex = t34KoMatches.findIndex(match => match.id === updated.id);
+        if (allIndex >= 0) t34KoMatches[allIndex] = updated;
+        updatedQFIds.push(updated.id);
+      }
     }
   }
 
@@ -2095,11 +2003,14 @@ export async function registerRoutes(
         }
       }
       const t34Enabled = !!tSettings?.enableThirdAndFourthPlaceBracket;
-      const t34NeedsRepair = t34Enabled && matches.some(m =>
-        m.stage === "KNOCKOUT" &&
-        isThirdFourthPlaceRound(m.roundKey) &&
-        !m.playerAId,
-      );
+      const t34NeedsRepair = t34Enabled &&
+        matches.some(m => m.stage === "GROUP" && m.status === "COMPLETED") &&
+        matches.some(m =>
+          m.stage === "KNOCKOUT" &&
+          isThirdFourthPlaceRound(m.roundKey) &&
+          m.status !== "COMPLETED" &&
+          (!m.playerAId || !m.playerBId),
+        );
       if (t34NeedsRepair) {
         const repaired = await repairThirdFourthPlaceBracket(id, tSettings);
         if (repaired) matches = await storage.getMatchesByTournamentId(id);
@@ -3016,11 +2927,14 @@ export async function registerRoutes(
           }
         }
         const t34Enabled = !!tSettings?.enableThirdAndFourthPlaceBracket;
-        const t34NeedsRepair = t34Enabled && allMatches.some(m =>
-          m.stage === 'KNOCKOUT' &&
-          isThirdFourthPlaceRound(m.roundKey) &&
-          !m.playerAId,
-        );
+        const t34NeedsRepair = t34Enabled &&
+          allMatches.some(m => m.stage === 'GROUP' && m.status === 'COMPLETED') &&
+          allMatches.some(m =>
+            m.stage === 'KNOCKOUT' &&
+            isThirdFourthPlaceRound(m.roundKey) &&
+            m.status !== 'COMPLETED' &&
+            (!m.playerAId || !m.playerBId),
+          );
         if (t34NeedsRepair) {
           const repaired = await repairThirdFourthPlaceBracket(tournamentId, tSettings);
           if (repaired) allMatches = await storage.getMatchesByTournamentId(tournamentId);
