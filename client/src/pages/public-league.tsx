@@ -65,6 +65,10 @@ interface PublicLeagueData {
     relegationCount: number;
   };
   tournaments: Array<{ id: number; name: string; status: string; eventDate: string | null }>;
+  pointsSummary?: {
+    hasConsolationPoints: boolean;
+    hasHistoricalLegacyTournaments: boolean;
+  };
   standings: StandingRow[];
   playerMatches: Record<string, PlayerMatch[]>;
 }
@@ -76,6 +80,14 @@ function getRoundDisplayName(roundKey: string): string {
     case 'F': return 'Final';
     case 'R16': return 'Round of 16';
     case 'R32': return 'Round of 32';
+    case 'BRONZE': return 'Bronze Medal Match';
+    case 'TP_QF': return '3rd Place QF';
+    case 'TP_SF': return '3rd Place SF';
+    case 'TP_F': return '3rd Place Final';
+    case 'T34_R16': return '3rd & 4th Place R16';
+    case 'T34_QF': return '3rd & 4th Place QF';
+    case 'T34_SF': return '3rd & 4th Place SF';
+    case 'T34_F': return '3rd & 4th Place Final';
     default:
       if (roundKey.startsWith('R')) return `Round ${roundKey.replace('R', '')}`;
       return roundKey;
@@ -255,17 +267,38 @@ export default function PublicLeague() {
 
         {!isEmbed && (
           <div className="flex flex-col gap-2 sm:gap-3">
-            <div className="flex items-center gap-2 sm:gap-3 flex-wrap text-xs sm:text-sm text-muted-foreground">
-              <span className="font-medium text-foreground">Points:</span>
-              <span>Group — 5</span>
-              <span className="text-border">|</span>
-              <span>QF — 10</span>
-              <span className="text-border">|</span>
-              <span>SF — 20</span>
-              <span className="text-border">|</span>
-              <span>RU — 30</span>
-              <span className="text-border">|</span>
-              <span>Winner — 40</span>
+            <div className="flex flex-col gap-1 text-xs sm:text-sm text-muted-foreground">
+              <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+                <span className="font-medium text-foreground">Main Points:</span>
+                <span>Group — 5</span>
+                <span className="text-border">|</span>
+                <span>R16 — 8</span>
+                <span className="text-border">|</span>
+                <span>QF — 10</span>
+                <span className="text-border">|</span>
+                <span>SF — 20</span>
+                <span className="text-border">|</span>
+                <span>RU — 30</span>
+                <span className="text-border">|</span>
+                <span>Winner — 40</span>
+              </div>
+              <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+                <span className="font-medium text-amber-700 dark:text-amber-400">Consolation (when enabled):</span>
+                <span>R16 — 6</span>
+                <span className="text-border">|</span>
+                <span>QF — 8</span>
+                <span className="text-border">|</span>
+                <span>SF — 10</span>
+                <span className="text-border">|</span>
+                <span>RU — 15</span>
+                <span className="text-border">|</span>
+                <span>Winner — 20</span>
+              </div>
+              {data.pointsSummary?.hasHistoricalLegacyTournaments && (
+                <p className="text-xs text-muted-foreground">
+                  Consolation finishing points apply automatically to eligible consolation tournaments created under the updated rules; earlier historical tournaments keep their original points.
+                </p>
+              )}
             </div>
             {(promoCount > 0 || relegCount > 0) && (
               <div className="flex items-center gap-4 flex-wrap">

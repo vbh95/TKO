@@ -490,3 +490,150 @@ test("rounds helper builds R16, QF, SF, F for 5–8 groups", () => {
     [["T34_SF", 2], ["T34_F", 1]],
   );
 });
+
+test("server automatically persists internal consolationPointsPolicy for both consolation formats regardless of league association", async () => {
+  const { rows, request } = await harness();
+
+  const standard = await request("post", api.tournaments.create.path, {
+    name: "Standard Standalone",
+    type: "MULTI_STAGE",
+    randomize: false,
+    playerNames: Array.from({ length: 16 }, (_, i) => `S${i + 1}`),
+    settings: { groupCount: 4, groupBestOf: 3, promotedPerGroup: 2 },
+  });
+  assert.equal(standard.data.settings.consolationPointsPolicy, undefined);
+
+  const tp = await request("post", api.tournaments.create.path, {
+    name: "3rd Place Standalone",
+    type: "MULTI_STAGE",
+    randomize: false,
+    playerNames: Array.from({ length: 16 }, (_, i) => `T${i + 1}`),
+    settings: { groupCount: 4, groupBestOf: 3, promotedPerGroup: 2, enableThirdPlaceBracket: true },
+  });
+  assert.equal(tp.data.settings.consolationPointsPolicy, "v2");
+
+  const t34 = await request("post", api.tournaments.create.path, {
+    name: "3rd & 4th Standalone",
+    type: "MULTI_STAGE",
+    randomize: false,
+    playerNames: Array.from({ length: 16 }, (_, i) => `C${i + 1}`),
+    settings: { groupCount: 4, groupBestOf: 3, promotedPerGroup: 2, enableThirdAndFourthPlaceBracket: true },
+  });
+  assert.equal(t34.data.settings.consolationPointsPolicy, "v2");
+  assert.equal(rows.tournaments.every(t => t.leagueId === null), true);
+});
+
+test("standalone 24-player tournament contributes 0 until associated, then exactly 277, and cleanly removes/reassociates without duplication", async () => {
+  const { rows, request } = await harness();
+  rows.leagues.push({ id: 1, userId: 1, name: "2026/27 Season", shareToken: "season-2627-auto", promotionCount: 8, relegationCount: 0 });
+
+  // Create standalone (no leagueId, no consolationPointsPolicy in request)
+  const createRes = await request("post", api.tournaments.create.path, {
+    name: "Standalone 24P",
+    type: "MULTI_STAGE",
+    randomize: false,
+    playerNames: Array.from({ length: 24 }, (_, i) => `Player ${String(i + 1).padStart(2, "0")}`),
+    settings: {
+      groupCount: 4,
+      groupBestOf: 3,
+      promotedPerGroup: 2,
+      seeded: true,
+      enableThirdAndFourthPlaceBracket: true,
+    },
+  });
+  const tournamentId = createRes.data.id;
+  assert.equal(createRes.data.settings.consolationPointsPolicy, "v2");
+
+  await finishGroupStage(request, rows, tournamentId);
+  for (const rk of ["QF", "SF", "F", "T34_QF", "T34_SF", "T34_F"]) {
+    for (const m of rows.matches.filter(item => item.tournamentId === tournamentId && item.roundKey === rk)) {
+      if (m.status === "COMPLETED") continue;
+      await request("put", api.matches.update.path, {
+        scoreA: Math.ceil(m.bestOf / 2),
+        scoreB: 0,
+        winnerId: m.playerAId,
+      }, { id: `${m.id}` });
+    }
+  }
+  assert.equal(rows.tournaments[0].status, "COMPLETED");
+
+  // Standalone: league receives 0 points, 0 attendance, 0 wins
+  const beforeAssoc = await request("get", "/api/leagues/:id/standings", {}, { id: "1" });
+  assert.equal(beforeAssoc.data.standings.length, 0);
+
+  // Associate completed tournament with league
+  await request("put", "/api/tournaments/:id/league", { leagueId: 1 }, { id: `${tournamentId}` });
+  assert.equal(rows.tournaments[0].settings.consolationPointsPolicy, "v2");
+
+  const afterAssoc = await request("get", "/api/leagues/:id/standings", {}, { id: "1" });
+  assert.equal(afterAssoc.data.standings.length, 24);
+  assert.equal(afterAssoc.data.standings.reduce((s: number, r: any) => s + r.points, 0), 277);
+  assert.equal(afterAssoc.data.standings.reduce((s: number, r: any) => s + r.wins, 0), 1);
+  assert.deepEqual(afterAssoc.data.pointsSummary, {
+    hasConsolationPoints: true,
+    hasHistoricalLegacyTournaments: false,
+  });
+
+  const publicAfterAssoc = await request("get", "/api/public/league/:shareToken", {}, { shareToken: "season-2627-auto" });
+  assert.equal(publicAfterAssoc.data.standings.reduce((s: number, r: any) => s + r.points, 0), 277);
+  assert.deepEqual(publicAfterAssoc.data.pointsSummary, {
+    hasConsolationPoints: true,
+    hasHistoricalLegacyTournaments: false,
+  });
+
+  // Remove association: league returns to 0 while tournament results & policy remain intact
+  await request("put", "/api/tournaments/:id/league", { leagueId: null }, { id: `${tournamentId}` });
+  const afterRemove = await request("get", "/api/leagues/:id/standings", {}, { id: "1" });
+  assert.equal(afterRemove.data.standings.length, 0);
+  assert.equal(rows.tournaments[0].status, "COMPLETED");
+  assert.equal(rows.tournaments[0].settings.consolationPointsPolicy, "v2");
+
+  // Reassociate: exact 277 points again, no duplication
+  await request("put", "/api/tournaments/:id/league", { leagueId: 1 }, { id: `${tournamentId}` });
+  const afterReassoc = await request("get", "/api/leagues/:id/standings", {}, { id: "1" });
+  assert.equal(afterReassoc.data.standings.reduce((s: number, r: any) => s + r.points, 0), 277);
+  assert.ok(afterReassoc.data.standings.every((r: any) => r.tournaments === 1));
+});
+
+test("historical legacy consolation tournament in a league retains original points alongside a new automatic v2 tournament", async () => {
+  const { rows, request } = await harness();
+  rows.leagues.push({ id: 1, userId: 1, name: "Mixed Season", shareToken: "mixed-season", promotionCount: 4, relegationCount: 0 });
+
+  // Seed a historical tournament with enableThirdPlaceBracket: true and NO consolationPointsPolicy
+  rows.tournaments.push({
+    id: 1,
+    userId: 1,
+    leagueId: 1,
+    name: "Historical Legacy Event",
+    type: "MULTI_STAGE",
+    status: "COMPLETED",
+    settings: { groupCount: 2, enableThirdPlaceBracket: true },
+  });
+  rows.players.push(
+    { id: 1, tournamentId: 1, name: "Legacy Main Winner" },
+    { id: 2, tournamentId: 1, name: "Legacy Consolation Winner" },
+  );
+  rows.matches.push(
+    { id: 1, tournamentId: 1, stage: "KNOCKOUT", roundKey: "F", status: "COMPLETED", playerAId: 1, playerBId: 99, winnerId: 1, scoreA: 3, scoreB: 0, order: 1 },
+    { id: 2, tournamentId: 1, stage: "KNOCKOUT", roundKey: "TP_F", status: "COMPLETED", playerAId: 2, playerBId: 98, winnerId: 2, scoreA: 3, scoreB: 0, order: 2 },
+  );
+
+  // Create a new 3rd-place consolation tournament in the same league (no client policy passed)
+  const newTp = await request("post", api.tournaments.create.path, {
+    name: "New Auto Consolation Event",
+    type: "MULTI_STAGE",
+    leagueId: 1,
+    randomize: false,
+    playerNames: ["New A", "New B", "New C", "New D", "New E", "New F"],
+    settings: { groupCount: 2, groupBestOf: 3, promotedPerGroup: 2, enableThirdPlaceBracket: true },
+  });
+  assert.equal(newTp.data.settings.consolationPointsPolicy, "v2");
+
+  const standingsRes = await request("get", "/api/leagues/:id/standings", {}, { id: "1" });
+  const legacyWinner = standingsRes.data.standings.find((s: any) => s.name === "Legacy Consolation Winner");
+  assert.equal(legacyWinner.points, 5, "historical tournament without v2 policy retains legacy 5 points");
+  assert.deepEqual(standingsRes.data.pointsSummary, {
+    hasConsolationPoints: true,
+    hasHistoricalLegacyTournaments: true,
+  });
+});

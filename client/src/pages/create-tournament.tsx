@@ -65,7 +65,6 @@ export default function CreateTournament() {
     const [t34QfBestOf, setT34QfBestOf] = useState(5);
     const [t34SfBestOf, setT34SfBestOf] = useState(5);
     const [t34FBestOf, setT34FBestOf] = useState(7);
-    const [useUpdatedConsolationPoints, setUseUpdatedConsolationPoints] = useState(false);
     const [enableBronzeMedalMatch, setEnableBronzeMedalMatch] = useState(false);
     const [bronzeMedalBestOf, setBronzeMedalBestOf] = useState(7);
 
@@ -261,11 +260,6 @@ export default function CreateTournament() {
                   ...(showT34SF ? { semiFinal: t34SfBestOf } : {}),
                   final: t34FBestOf,
                 }
-              : undefined,
-          consolationPointsPolicy:
-            (enableThirdPlaceBracket || enableThirdAndFourthPlaceBracket) &&
-            useUpdatedConsolationPoints
-              ? "v2"
               : undefined,
           enableBronzeMedalMatch: bronzeMedalEligible && enableBronzeMedalMatch ? true : undefined,
           bronzeMedalBestOf: bronzeMedalEligible && enableBronzeMedalMatch
@@ -594,24 +588,6 @@ export default function CreateTournament() {
                             </Select>
                           </div>
                         </div>
-                      </div>
-                    )}
-
-                    {type === "MULTI_STAGE" &&
-                      (enableThirdPlaceBracket || enableThirdAndFourthPlaceBracket) && (
-                      <div className="flex items-start justify-between gap-4 rounded-lg border p-3">
-                        <div className="space-y-1">
-                          <Label htmlFor="useUpdatedConsolationPoints">Updated consolation league points</Label>
-                          <p className="text-xs text-muted-foreground">
-                            Use the updated points policy for this tournament only. Historical results stay unchanged.
-                          </p>
-                        </div>
-                        <Switch
-                          id="useUpdatedConsolationPoints"
-                          checked={useUpdatedConsolationPoints}
-                          onCheckedChange={setUseUpdatedConsolationPoints}
-                          data-testid="toggle-updated-consolation-points"
-                        />
                       </div>
                     )}
 

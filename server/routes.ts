@@ -2206,11 +2206,26 @@ export async function registerRoutes(
         }
       }
 
+      // Enforce automatic internal points versioning server-side whenever either
+      // consolation bracket format is enabled, independent of league association.
+      const usesConsolationBracket = !!(
+        input.settings?.enableThirdPlaceBracket ||
+        input.settings?.enableThirdAndFourthPlaceBracket
+      );
+      const persistedSettings: TournamentSettings = {
+        ...(input.settings || {}),
+      };
+      if (usesConsolationBracket) {
+        persistedSettings.consolationPointsPolicy = "v2";
+      } else {
+        delete persistedSettings.consolationPointsPolicy;
+      }
+
       const tournament = await storage.createTournament({
         name: input.name,
         type: input.type,
         userId,
-        settings: input.settings,
+        settings: persistedSettings,
         status: "NOT_STARTED",
         leagueId: input.leagueId || null,
         isLegacy: input.isLegacy || false,
@@ -3788,9 +3803,20 @@ export async function registerRoutes(
       return b.tournaments - a.tournaments;
     });
 
+    const hasConsolationPoints = leagueTournaments.some(
+      t => (t.settings as any)?.consolationPointsPolicy === "v2",
+    );
+    const hasHistoricalLegacyTournaments = leagueTournaments.some(
+      t => (t.settings as any)?.consolationPointsPolicy !== "v2",
+    );
+
     res.json({
       league,
       tournaments: leagueTournaments.map(t => ({ id: t.id, name: t.name, status: t.status })),
+      pointsSummary: {
+        hasConsolationPoints,
+        hasHistoricalLegacyTournaments,
+      },
       standings: standings.map((s, i) => ({
         position: i + 1,
         name: s.name,
@@ -4100,6 +4126,13 @@ export async function registerRoutes(
 
     console.log(`[perf] GET /api/public/league/${shareToken} total=${Date.now() - t0}ms tournaments=${leagueTournaments.length}`);
 
+    const hasConsolationPoints = leagueTournaments.some(
+      t => (t.settings as any)?.consolationPointsPolicy === "v2",
+    );
+    const hasHistoricalLegacyTournaments = leagueTournaments.some(
+      t => (t.settings as any)?.consolationPointsPolicy !== "v2",
+    );
+
     res.json({
       league: {
         name: league.name,
@@ -4109,6 +4142,10 @@ export async function registerRoutes(
         relegationCount: league.relegationCount,
       },
       tournaments: leagueTournaments.map(t => ({ id: t.id, name: t.name, status: t.status, eventDate: t.eventDate })),
+      pointsSummary: {
+        hasConsolationPoints,
+        hasHistoricalLegacyTournaments,
+      },
       standings: standings.map((s, i) => ({
         position: i + 1,
         name: s.name,
