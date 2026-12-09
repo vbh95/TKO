@@ -285,17 +285,28 @@ export default function LeagueDetail() {
             <span className="font-medium text-foreground">Points:</span>
             <span>Group Stage — 5</span>
             <span className="text-border">|</span>
-            <span>R16 — 8 (Bronze-enabled events)</span>
+            <span>R16 — 8</span>
             <span className="text-border">|</span>
             <span>QF — 10</span>
             <span className="text-border">|</span>
-            <span>SF / 4th Place — 20</span>
-            <span className="text-border">|</span>
-            <span>3rd Place (Bronze) — 25 when enabled</span>
+            <span>SF — 20</span>
             <span className="text-border">|</span>
             <span>Runner-Up — 30</span>
             <span className="text-border">|</span>
             <span>Winner — 40</span>
+            {tournaments.some((t: any) => t.settings?.consolationPointsPolicy === "v2") ? (
+              <>
+                <span className="text-border">|</span>
+                <span className="text-amber-700 dark:text-amber-400">
+                  Consolation: R16 — 6, QF — 8, SF — 10, Runner-Up — 15, Winner — 20
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-border">|</span>
+                <span>3rd Place (Bronze) — 25 when enabled</span>
+              </>
+            )}
           </div>
 
           {(promoCount > 0 || relegCount > 0) && (

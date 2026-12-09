@@ -20,6 +20,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
+import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
 
 interface LiveScoring {
   matchId: number;
@@ -777,13 +778,21 @@ export default function PublicView() {
     F: 'Final',
     GF: 'Grand Final',
   };
-  const tpRoundDisplayNames: Record<string, string> = { TP_QF: 'Quarter-Final', TP_SF: 'Semi-Final', TP_F: 'Final' };
-  const tpRoundSortOrder: Record<string, number> = { 'Quarter-Final': 1, 'Semi-Final': 2, 'Final': 3 };
+  const tpRoundDisplayNames: Record<string, string> = {
+    T34_R16: 'Round of 16',
+    TP_QF: 'Quarter-Final',
+    T34_QF: 'Quarter-Final',
+    TP_SF: 'Semi-Final',
+    T34_SF: 'Semi-Final',
+    TP_F: 'Final',
+    T34_F: 'Final',
+  };
+  const tpRoundSortOrder: Record<string, number> = { 'Round of 16': 0, 'Quarter-Final': 1, 'Semi-Final': 2, 'Final': 3 };
 
   const buildMainMatchesByRound = () => {
     const acc: Record<string, typeof matches> = {};
     for (const match of matches) {
-      if (match.roundKey?.startsWith('TP_')) continue;
+      if (isConsolationRound(match.roundKey)) continue;
       const rawKey = match.groupId ? (groups.find(g => g.id === match.groupId)?.name || 'Group') : (match.roundKey || 'Other');
       const key = roundDisplayNames[rawKey] || rawKey;
       if (!acc[key]) acc[key] = [];
@@ -795,7 +804,7 @@ export default function PublicView() {
   const buildTpMatchesByRound = () => {
     const acc: Record<string, typeof matches> = {};
     for (const match of matches) {
-      if (!match.roundKey?.startsWith('TP_')) continue;
+      if (!isConsolationRound(match.roundKey)) continue;
       const key = tpRoundDisplayNames[match.roundKey] || match.roundKey;
       if (!acc[key]) acc[key] = [];
       acc[key].push(match);
@@ -898,8 +907,13 @@ export default function PublicView() {
     : [];
 
     const hasThirdPlaceBracket = (tournament.settings as any)?.enableThirdPlaceBracket === true;
-    const mainKoMatches = knockoutStageMatches.filter(m => !m.roundKey?.startsWith('TP_'));
-    const tpKoMatches = knockoutStageMatches.filter(m => m.roundKey?.startsWith('TP_'));
+    const hasThirdAndFourthPlaceBracket = (tournament.settings as any)?.enableThirdAndFourthPlaceBracket === true;
+    const hasConsolationBracket = hasThirdPlaceBracket || hasThirdAndFourthPlaceBracket;
+    const consolationLabel = hasThirdAndFourthPlaceBracket
+      ? '3rd & 4th Place Consolation Bracket'
+      : '3rd Place Tournament';
+    const mainKoMatches = knockoutStageMatches.filter(m => !isConsolationRound(m.roundKey));
+    const tpKoMatches = knockoutStageMatches.filter(m => isConsolationRound(m.roundKey));
 
     type KnockoutCard = { match?: typeof matches[0]; isLive: boolean; label: string; allDone?: boolean };
 
@@ -931,9 +945,17 @@ export default function PublicView() {
       return cards;
     };
 
-    const koOrder: Record<string, number> = { QF: 1, SF: 2, BRONZE: 3, F: 4, GF: 5 };
-    const tpKoOrder: Record<string, number> = { TP_QF: 1, TP_SF: 2, TP_F: 3 };
-    const tpRoundNames: Record<string, string> = { TP_QF: 'Quarter Final', TP_SF: 'Semi Final', TP_F: 'Final' };
+    const koOrder: Record<string, number> = { R16: 0, QF: 1, SF: 2, BRONZE: 3, F: 4, GF: 5 };
+    const tpKoOrder: Record<string, number> = { T34_R16: 0, TP_QF: 1, T34_QF: 1, TP_SF: 2, T34_SF: 2, TP_F: 3, T34_F: 3 };
+    const tpRoundNames: Record<string, string> = {
+      T34_R16: 'Round of 16',
+      TP_QF: 'Quarter Final',
+      T34_QF: 'Quarter Final',
+      TP_SF: 'Semi Final',
+      T34_SF: 'Semi Final',
+      TP_F: 'Final',
+      T34_F: 'Final',
+    };
 
     const mainKnockoutCards = buildKnockoutCards(mainKoMatches, koOrder, getRoundDisplayName);
     const tpKnockoutCards = buildKnockoutCards(tpKoMatches, tpKoOrder, rk => tpRoundNames[rk] || rk);
@@ -944,7 +966,7 @@ export default function PublicView() {
   const hasGroupMatches = groupStageMatches.length > 0;
   const showGroupSlots = hasGroupMatches && !groupsFinished && groupSlots.length > 0;
   const showKnockoutSection = groupsFinished && (mainKnockoutCards.length > 0 || tpKnockoutCards.length > 0);
-  const showTpTab = hasThirdPlaceBracket;
+  const showTpTab = hasConsolationBracket;
 
   return (
     <div className="min-h-screen bg-background">
@@ -976,8 +998,8 @@ export default function PublicView() {
             const activeLiveCount = activeCompetition === 'all-live'
               ? liveMatches.length
               : activeCompetition === '3rd-place'
-                ? liveMatches.filter(m => m.roundKey?.startsWith('TP_')).length
-                : liveMatches.filter(m => !m.roundKey?.startsWith('TP_')).length;
+                ? liveMatches.filter(m => isConsolationRound(m.roundKey)).length
+                : liveMatches.filter(m => !isConsolationRound(m.roundKey)).length;
             return activeLiveCount > 0 ? (
               <span className="flex items-center gap-1 text-sm">
                 <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
@@ -1029,8 +1051,8 @@ export default function PublicView() {
                   : "bg-background text-foreground border-border hover:bg-muted"
               )}
             >
-              3rd Place Tournament
-              {liveMatches.filter(m => m.roundKey?.startsWith('TP_')).length > 0 && (
+              {consolationLabel}
+              {liveMatches.filter(m => isConsolationRound(m.roundKey)).length > 0 && (
                 <span className="w-2 h-2 bg-green-400 rounded-full animate-pulse" />
               )}
             </button>
@@ -1133,12 +1155,12 @@ export default function PublicView() {
                 {liveMatches.map((match: any) => {
                   const ls = liveScorings.get(match.id);
                   const isGroupMatch = !!match.groupId;
-                  const isTpMatch = match.roundKey?.startsWith('TP_');
+                  const isTpMatch = isConsolationRound(match.roundKey);
                   const isBronzeMatch = match.roundKey === 'BRONZE';
                   const contextLabel = isGroupMatch
                     ? 'Group Stage'
                     : isTpMatch
-                      ? '3rd Place'
+                      ? (isThirdFourthPlaceRound(match.roundKey) ? '3rd & 4th Place' : '3rd Place')
                       : isBronzeMatch ? 'Bronze Medal Match' : 'Main Bracket';
                   const contextColor = isGroupMatch
                     ? 'bg-muted text-muted-foreground border-border'
@@ -1180,12 +1202,12 @@ export default function PublicView() {
             <div className="flex items-center gap-2 mb-4">
               <Trophy className={cn("w-5 h-5", activeCompetition === '3rd-place' ? "text-amber-500" : "text-yellow-500")} />
               <h2 className="text-xl font-display font-bold">
-                {activeCompetition === '3rd-place' ? '3rd Place Bracket' : 'Knockout Stage'}
+                {activeCompetition === '3rd-place' ? (hasThirdAndFourthPlaceBracket ? '3rd & 4th Place Consolation Bracket' : '3rd Place Bracket') : 'Knockout Stage'}
               </h2>
               {(() => {
                 const koLiveCount = activeCompetition === '3rd-place'
-                  ? liveMatches.filter(m => m.roundKey?.startsWith('TP_')).length
-                  : liveMatches.filter(m => !m.roundKey?.startsWith('TP_')).length;
+                  ? liveMatches.filter(m => isConsolationRound(m.roundKey)).length
+                  : liveMatches.filter(m => !isConsolationRound(m.roundKey)).length;
                 return koLiveCount > 0 ? (
                   <Badge variant="default" className="ml-1 bg-green-600">{koLiveCount} Live</Badge>
                 ) : null;
@@ -1282,7 +1304,9 @@ export default function PublicView() {
                       <tbody>
                         {standings.map((player, idx) => {
                           const mainQualifier = idx < 2;
-                          const thirdPlaceQualifier = hasThirdPlaceBracket && idx === 2;
+                          const thirdPlaceQualifier =
+                            (hasThirdPlaceBracket && idx === 2) ||
+                            (hasThirdAndFourthPlaceBracket && (idx === 2 || idx === 3));
                           const highlighted = mainQualifier || thirdPlaceQualifier;
                           const qualifierRowStyle = mainQualifier
                             ? "bg-green-50 dark:bg-green-950/30"
@@ -1394,7 +1418,7 @@ export default function PublicView() {
                   let bronzePlace: 3 | 4 | null = null;
                   const playerMatches = matches.filter((m: any) => m.playerAId === playerId || m.playerBId === playerId);
                   for (const m of playerMatches) {
-                    if (m.stage === 'KNOCKOUT' && !m.roundKey?.startsWith('TP_')) {
+                    if (m.stage === 'KNOCKOUT' && !isConsolationRound(m.roundKey)) {
                       const p = roundPriority[m.roundKey] || 0;
                       if (p > bestPriority) { bestPriority = p; bestRound = m.roundKey; }
                     }
@@ -1430,10 +1454,11 @@ export default function PublicView() {
                   return 'bg-muted text-muted-foreground border-border';
                 };
 
+                const isV2Policy = (tournament.settings as any)?.consolationPointsPolicy === 'v2';
                 const getPoints = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                   if (bestRound === 'F' && wonFinal) return 40;
                   if (bestRound === 'F') return 30;
-                  if (bronzePlace === 3) return 25;
+                  if (bronzePlace === 3) return isV2Policy ? 20 : 25;
                   if (bronzePlace === 4) return 20;
                   if (bestRound === 'SF') return 20;
                   if (bestRound === 'QF') return 10;
@@ -1445,7 +1470,7 @@ export default function PublicView() {
                 const getTotalLegsWon = (playerId: number) => {
                   let total = 0;
                   for (const m of matches) {
-                    if (m.status !== 'COMPLETED' || m.roundKey?.startsWith('TP_') || m.roundKey === 'BRONZE') continue;
+                    if (m.status !== 'COMPLETED' || isConsolationRound(m.roundKey) || m.roundKey === 'BRONZE') continue;
                     if (m.playerAId === playerId) total += (m.scoreA || 0);
                     if (m.playerBId === playerId) total += (m.scoreB || 0);
                   }
@@ -1553,53 +1578,67 @@ export default function PublicView() {
 
             <TabsContent value="leaderboard">
               {(() => {
-                const tpPriority: Record<string, number> = { 'TP_F': 3, 'TP_SF': 2, 'TP_QF': 1 };
+                const isV2Policy = (tournament.settings as any)?.consolationPointsPolicy === 'v2';
+                const tpPriority: Record<string, number> = {
+                  'TP_F': 4, 'T34_F': 4,
+                  'TP_SF': 3, 'T34_SF': 3,
+                  'TP_QF': 2, 'T34_QF': 2,
+                  'T34_R16': 1,
+                };
 
                 const tpPlayerIds = new Set<number>();
                 for (const m of matches) {
-                  if (!m.roundKey?.startsWith('TP_')) continue;
+                  if (!isConsolationRound(m.roundKey)) continue;
                   if (m.playerAId) tpPlayerIds.add(m.playerAId);
                   if (m.playerBId) tpPlayerIds.add(m.playerBId);
                 }
 
                 const getTpBestRound = (playerId: number) => {
-                  let bestRound = 'TP_QF';
+                  let bestRound = hasThirdAndFourthPlaceBracket ? 'T34_QF' : 'TP_QF';
                   let bestPriority = 0;
                   let wonFinal = false;
                   for (const m of matches) {
-                    if (!m.roundKey?.startsWith('TP_')) continue;
+                    if (!isConsolationRound(m.roundKey)) continue;
                     if (m.playerAId !== playerId && m.playerBId !== playerId) continue;
                     const p = tpPriority[m.roundKey] || 0;
                     if (p > bestPriority) { bestPriority = p; bestRound = m.roundKey; }
-                    if (m.roundKey === 'TP_F' && m.status === 'COMPLETED' && m.winnerId === playerId) wonFinal = true;
+                    if ((m.roundKey === 'TP_F' || m.roundKey === 'T34_F') && m.status === 'COMPLETED' && m.winnerId === playerId) wonFinal = true;
                   }
                   return { bestRound, wonFinal };
                 };
 
                 const getTpLabel = (bestRound: string, wonFinal: boolean) => {
-                  if (bestRound === 'TP_F') return wonFinal ? 'Winner' : 'Runner-Up';
-                  if (bestRound === 'TP_SF') return 'Semi-Finalist';
-                  return 'Quarter-Finalist';
+                  if (bestRound === 'TP_F' || bestRound === 'T34_F') return wonFinal ? 'Winner' : 'Runner-Up';
+                  if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 'Semi-Finalist';
+                  if (bestRound === 'TP_QF' || bestRound === 'T34_QF') return 'Quarter-Finalist';
+                  return 'Round of 16';
                 };
 
                 const getTpBadgeColor = (bestRound: string, wonFinal: boolean) => {
-                  if (bestRound === 'TP_F' && wonFinal) return 'bg-amber-500 text-white border-amber-600';
-                  if (bestRound === 'TP_F') return 'bg-amber-400 text-white border-amber-500';
-                  if (bestRound === 'TP_SF') return 'bg-amber-300 text-amber-900 border-amber-400';
+                  if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonFinal) return 'bg-amber-500 text-white border-amber-600';
+                  if (bestRound === 'TP_F' || bestRound === 'T34_F') return 'bg-amber-400 text-white border-amber-500';
+                  if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 'bg-amber-300 text-amber-900 border-amber-400';
                   return 'bg-amber-200 text-amber-900 border-amber-300';
                 };
 
                 const getTpPoints = (bestRound: string, wonFinal: boolean) => {
-                  if (bestRound === 'TP_F' && wonFinal) return 7.5;
-                  if (bestRound === 'TP_F') return 7;
-                  if (bestRound === 'TP_SF') return 6.5;
+                  if (isV2Policy) {
+                    if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonFinal) return 20;
+                    if (bestRound === 'TP_F' || bestRound === 'T34_F') return 15;
+                    if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 10;
+                    if (bestRound === 'TP_QF' || bestRound === 'T34_QF') return 8;
+                    return 6;
+                  }
+                  if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonFinal) return 7.5;
+                  if (bestRound === 'TP_F' || bestRound === 'T34_F') return 7;
+                  if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 6.5;
                   return 6;
                 };
 
                 const getTpLegsWon = (playerId: number) => {
                   let total = 0;
                   for (const m of matches) {
-                    if (!m.roundKey?.startsWith('TP_') || m.status !== 'COMPLETED') continue;
+                    if (!isConsolationRound(m.roundKey) || m.status !== 'COMPLETED') continue;
                     if (m.playerAId === playerId) total += (m.scoreA || 0);
                     if (m.playerBId === playerId) total += (m.scoreB || 0);
                   }
@@ -1635,7 +1674,9 @@ export default function PublicView() {
                 return (
                   <Card className="shadow-md overflow-hidden border-amber-200 dark:border-amber-800">
                     <CardHeader className="py-4 px-4 border-b border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-900/10">
-                      <CardTitle className="text-amber-800 dark:text-amber-300 text-lg font-bold">3rd Place Leaderboard</CardTitle>
+                      <CardTitle className="text-amber-800 dark:text-amber-300 text-lg font-bold">
+                        {hasThirdAndFourthPlaceBracket ? '3rd & 4th Place Leaderboard' : '3rd Place Leaderboard'}
+                      </CardTitle>
                     </CardHeader>
                     <CardContent className="p-0">
                       <Table>

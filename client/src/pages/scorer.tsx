@@ -32,6 +32,7 @@ import { cn } from "@/lib/utils";
 import { useSocket } from "@/hooks/use-socket";
 import { useToast } from "@/hooks/use-toast";
 import { subscribeToScorerUpdates } from "@/lib/scorer-updates";
+import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
 
 interface BoardData {
   tournament: {
@@ -1260,7 +1261,10 @@ export default function ScorerPage() {
   const bestOf = (tournament.settings as any)?.groupBestOf || 3;
   const legsToWin = Math.ceil(bestOf / 2);
 
-  const isTPMatch = (match: BoardData['matches'][0]) => !!match.roundKey?.startsWith('TP_');
+  const isTPMatch = (match: BoardData['matches'][0]) => isConsolationRound(match.roundKey);
+
+  const getConsolationBadgeLabel = (match: BoardData['matches'][0]) =>
+    isThirdFourthPlaceRound(match.roundKey) ? '3rd & 4th Place' : '3rd Place';
 
   const getMatchTypeLabel = (match: BoardData['matches'][0]) => {
     if (match.groupId) return 'Group';
@@ -1268,6 +1272,10 @@ export default function ScorerPage() {
     if (rk === 'TP_F') return '3rd Place Final';
     if (rk === 'TP_SF') return '3rd Place SF';
     if (rk === 'TP_QF') return '3rd Place QF';
+    if (rk === 'T34_F') return '3rd & 4th Place Final';
+    if (rk === 'T34_SF') return '3rd & 4th Place SF';
+    if (rk === 'T34_QF') return '3rd & 4th Place QF';
+    if (rk === 'T34_R16') return '3rd & 4th Place R16';
     if (rk === 'BRONZE') return 'Bronze Medal Match';
     if (rk === 'F') return 'Final';
     if (rk === 'SF') return 'Semi-Final';
@@ -2693,7 +2701,7 @@ export default function ScorerPage() {
                 <span className={isTPMatch(inProgressMatch) ? "w-3 h-3 bg-amber-500 rounded-full animate-pulse" : "w-3 h-3 bg-green-500 rounded-full animate-pulse"} />
                 Now Playing
                 {isTPMatch(inProgressMatch) && (
-                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">{getConsolationBadgeLabel(inProgressMatch)}</Badge>
                 )}
                 <Badge variant="secondary" className="ml-auto text-xs">{getMatchTypeLabel(inProgressMatch)}</Badge>
               </CardTitle>
@@ -2768,7 +2776,7 @@ export default function ScorerPage() {
                 <Play className={isTPMatch(nextUpMatch) ? "w-5 h-5 text-amber-600" : "w-5 h-5 text-primary"} />
                 Next Up
                 {isTPMatch(nextUpMatch) && (
-                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">{getConsolationBadgeLabel(nextUpMatch)}</Badge>
                 )}
                 <Badge variant="secondary" className="ml-auto text-xs">{getMatchTypeLabel(nextUpMatch)}</Badge>
               </CardTitle>

@@ -89,7 +89,7 @@ export function getDefaultMatchBoardNumber(
     const boardCount = hasValidBoardRotation(groupCount, settings)
       ? settings.numberOfBoards || groupCount
       : groupCount;
-    if (match.roundKey === "BRONZE") return Math.min(2, boardCount);
+    if (match.roundKey === "BRONZE") return boardCount >= 3 ? 2 : 1;
     return getThirdFourthPlaceBoardNumber(
       matchIndex,
       isThirdFourthPlaceRound(match.roundKey),
