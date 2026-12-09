@@ -104,6 +104,7 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import type { Match, Player, GroupMembership, BoardSession } from "@shared/schema";
 import { cn } from "@/lib/utils";
 import { PostMatchOverlaySettings } from "@/components/post-match-overlay-settings";
+import { PreStartConfigEditor } from "@/components/tournament-config-editor";
 
 function InlineScorerEdit({ matchId, tournamentId, currentName, isLegacy }: { matchId: number; tournamentId: number; currentName: string | null; isLegacy?: boolean }) {
   const [editing, setEditing] = useState(false);
@@ -2413,6 +2414,8 @@ export default function TournamentDetail() {
           open={isSettingsDialogOpen}
           onOpenChange={setIsSettingsDialogOpen}
           tournament={tournament}
+          playerCount={players.length}
+          hasBegun={(data as any)?.hasBegun ?? true}
           isOwner={isOwner}
           isCollaborator={isCollaborator}
           isSuperUserViewing={isSuperUserViewing}
@@ -2630,7 +2633,7 @@ function SharePublicDialog({ open, onOpenChange, tournament, enableShare, regene
 }
 
 function TournamentSettingsDialog({
-  open, onOpenChange, tournament, isOwner, isCollaborator, isSuperUserViewing,
+  open, onOpenChange, tournament, playerCount, hasBegun, isOwner, isCollaborator, isSuperUserViewing,
   ownerName,
   leaguesList, selectedLeagueId, setSelectedLeagueId,
   renameName, setRenameName,
@@ -2641,6 +2644,8 @@ function TournamentSettingsDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   tournament: any;
+  playerCount: number;
+  hasBegun: boolean;
   isOwner: boolean;
   isCollaborator: boolean;
   isSuperUserViewing: boolean;
@@ -2838,6 +2843,18 @@ function TournamentSettingsDialog({
                   Manage Tablets
                 </Button>
               </div>
+            </>
+          )}
+
+          {isOwner && !tournament.isLegacy && (
+            <>
+              <Separator />
+              <PreStartConfigEditor
+                tournament={tournament}
+                playerCount={playerCount}
+                hasBegun={hasBegun}
+                onSaved={() => onOpenChange(false)}
+              />
             </>
           )}
 

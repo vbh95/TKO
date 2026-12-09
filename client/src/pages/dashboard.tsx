@@ -1,5 +1,5 @@
 import { Link } from "wouter";
-import { Plus, Search, Trophy, ArrowUpDown, Calendar, ChevronRight, Trash2, UserCheck } from "lucide-react";
+import { Plus, Search, Trophy, ArrowUpDown, Calendar, ChevronRight, Trash2, UserCheck, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -117,6 +117,17 @@ function TournamentListRow({ tournament }: { tournament: Tournament & { isCollab
             COMPLETED
           </Badge>
         )}
+        <Link href={`/create?from=${tournament.id}`}>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 text-xs"
+            data-testid={`button-copy-format-list-${tournament.id}`}
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Create Using Format / Settings</span>
+          </Button>
+        </Link>
         {!isCollaborator && (
           <AlertDialog>
             <AlertDialogTrigger asChild>

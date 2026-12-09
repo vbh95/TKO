@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { useLocation } from "wouter";
+import { useEffect, useRef, useState } from "react";
+import { useLocation, useSearch } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { LayoutShell } from "@/components/layout-shell";
 import { Button } from "@/components/ui/button";
@@ -16,20 +16,38 @@ import {
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { useCreateTournament } from "@/hooks/use-tournaments";
-import { Loader2, Plus, Trash2, Trophy, Users, History, UserPlus, X } from "lucide-react";
+import { Loader2, Plus, Trash2, Trophy, Users, History, UserPlus, X, Copy } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Separator } from "@/components/ui/separator";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
 import { isThirdFourthPlaceEligible } from "@shared/third-fourth-place-bracket";
+import type { ReusableTournamentConfig } from "@shared/tournament-config";
 
 export default function CreateTournament() {
   const [, setLocation] = useLocation();
+  const searchString = useSearch();
+  const fromParam = new URLSearchParams(searchString).get("from");
+  const sourceTournamentId = fromParam && /^\d+$/.test(fromParam) ? parseInt(fromParam, 10) : null;
   const { mutate: create, isPending } = useCreateTournament();
   const { toast } = useToast();
 
     const { data: leaguesList = [] } = useQuery<Array<{ id: number; name: string }>>({
       queryKey: ['/api/leagues'],
     });
+    const { data: templateConfig, isLoading: templateLoading, isError: templateError } = useQuery<ReusableTournamentConfig>({
+      queryKey: ['/api/tournaments/:id/template', sourceTournamentId],
+      queryFn: async () => {
+        const res = await fetch(`/api/tournaments/${sourceTournamentId}/template`);
+        if (!res.ok) {
+          throw new Error("Could not load settings from that tournament.");
+        }
+        return res.json();
+      },
+      enabled: sourceTournamentId !== null,
+      retry: false,
+    });
+    const appliedTemplateIdRef = useRef<number | null>(null);
+    const [copiedFromName, setCopiedFromName] = useState<string | null>(null);
     const [name, setName] = useState("");
     const [leagueId, setLeagueId] = useState<number | null>(null);
     const [type, setType] = useState("ROUND_ROBIN");
@@ -89,26 +107,112 @@ export default function CreateTournament() {
       setupPlayerCount,
       groupCount,
     );
-    const bronzeMedalEligible = mainKnockoutQualifierCount >= 4 && showSF;
+    const bronzeStructurallyCompatible =
+      type === "KNOCKOUT" || (type === "MULTI_STAGE" && groupCount >= 2);
+    const bronzeMedalEligible =
+      (mainKnockoutQualifierCount >= 4 && showSF) ||
+      (copiedFromName !== null && setupPlayerCount === 0 && bronzeStructurallyCompatible);
     const showTpQF = groupCount >= 5;
     const showTpSF = groupCount >= 3;
+    const thirdFourthStructurallyCompatible =
+      type === "MULTI_STAGE" && groupCount >= 2 && groupCount <= 8;
     const thirdFourthEligible = isThirdFourthPlaceEligible(
       type,
       setupPlayerCount,
       groupCount,
       2,
     );
+    const thirdFourthToggleEnabled =
+      thirdFourthEligible ||
+      (copiedFromName !== null && setupPlayerCount === 0 && thirdFourthStructurallyCompatible);
     const showT34R16 = groupCount >= 5;
     const showT34QF = groupCount >= 3;
     const showT34SF = groupCount >= 2;
+
+    useEffect(() => {
+      if (!templateConfig || appliedTemplateIdRef.current === templateConfig.sourceTournamentId) return;
+      appliedTemplateIdRef.current = templateConfig.sourceTournamentId;
+      const s = templateConfig.settings || {};
+      setCopiedFromName(templateConfig.sourceTournamentName);
+      setType(templateConfig.type);
+      setLeagueId(templateConfig.leagueId ?? null);
+      if (s.groupCount !== undefined) setGroupCount(s.groupCount);
+      if (s.groupBestOf !== undefined) setGroupBestOf(s.groupBestOf);
+      if (s.knockoutBestOf !== undefined) setKnockoutBestOf(s.knockoutBestOf);
+      if (s.knockoutBestOfByRound?.lastSixteen !== undefined) setR16BestOf(s.knockoutBestOfByRound.lastSixteen);
+      if (s.knockoutBestOfByRound?.quarterFinal !== undefined) setQfBestOf(s.knockoutBestOfByRound.quarterFinal);
+      if (s.knockoutBestOfByRound?.semiFinal !== undefined) setSfBestOf(s.knockoutBestOfByRound.semiFinal);
+      if (s.knockoutBestOfByRound?.final !== undefined) setFBestOf(s.knockoutBestOfByRound.final);
+      if (s.seeded !== undefined) setSeeded(Boolean(s.seeded));
+      if (s.pointsForWin !== undefined) setPointsForWin(s.pointsForWin);
+      if (s.pointsForLoss !== undefined) setPointsForLoss(s.pointsForLoss);
+      if (s.numBoards !== undefined) setNumBoards(s.numBoards);
+      if (s.useSets !== undefined) setUseSets(Boolean(s.useSets));
+      setGroupScheduleMode(s.groupScheduleMode === "board_rotation" ? "board_rotation" : "standard");
+      if (s.numberOfBoards !== undefined) setGroupNumBoards(s.numberOfBoards);
+      setEnableThirdPlaceBracket(Boolean(s.enableThirdPlaceBracket));
+      if (s.thirdPlaceBestOfByRound?.quarterFinal !== undefined) setTpQfBestOf(s.thirdPlaceBestOfByRound.quarterFinal);
+      if (s.thirdPlaceBestOfByRound?.semiFinal !== undefined) setTpSfBestOf(s.thirdPlaceBestOfByRound.semiFinal);
+      if (s.thirdPlaceBestOfByRound?.final !== undefined) setTpFBestOf(s.thirdPlaceBestOfByRound.final);
+      setEnableThirdAndFourthPlaceBracket(Boolean(s.enableThirdAndFourthPlaceBracket));
+      if (s.thirdAndFourthPlaceBestOfByRound?.lastSixteen !== undefined) setT34R16BestOf(s.thirdAndFourthPlaceBestOfByRound.lastSixteen);
+      if (s.thirdAndFourthPlaceBestOfByRound?.quarterFinal !== undefined) setT34QfBestOf(s.thirdAndFourthPlaceBestOfByRound.quarterFinal);
+      if (s.thirdAndFourthPlaceBestOfByRound?.semiFinal !== undefined) setT34SfBestOf(s.thirdAndFourthPlaceBestOfByRound.semiFinal);
+      if (s.thirdAndFourthPlaceBestOfByRound?.final !== undefined) setT34FBestOf(s.thirdAndFourthPlaceBestOfByRound.final);
+      setEnableBronzeMedalMatch(Boolean(s.enableBronzeMedalMatch));
+      if (s.bronzeMedalBestOf !== undefined) setBronzeMedalBestOf(s.bronzeMedalBestOf);
+    }, [templateConfig]);
+
+    useEffect(() => {
+      if (templateError) {
+        toast({
+          title: "Could not load source settings",
+          description: "Starting with default tournament settings instead.",
+          variant: "destructive",
+        });
+      }
+    }, [templateError, toast]);
+
+    const handleClearCopiedTemplate = () => {
+      appliedTemplateIdRef.current = null;
+      setCopiedFromName(null);
+      setLeagueId(null);
+      setType("ROUND_ROBIN");
+      setGroupCount(1);
+      setGroupBestOf(3);
+      setKnockoutBestOf(5);
+      setR16BestOf(5);
+      setQfBestOf(5);
+      setSfBestOf(7);
+      setFBestOf(9);
+      setSeeded(true);
+      setPointsForWin(2);
+      setPointsForLoss(0);
+      setNumBoards(1);
+      setUseSets(false);
+      setGroupScheduleMode("standard");
+      setGroupNumBoards(2);
+      setEnableThirdPlaceBracket(false);
+      setTpQfBestOf(3);
+      setTpSfBestOf(5);
+      setTpFBestOf(7);
+      setEnableThirdAndFourthPlaceBracket(false);
+      setT34R16BestOf(5);
+      setT34QfBestOf(5);
+      setT34SfBestOf(5);
+      setT34FBestOf(7);
+      setEnableBronzeMedalMatch(false);
+      setBronzeMedalBestOf(7);
+      setLocation("/create");
+    };
 
     useEffect(() => {
       if (!bronzeMedalEligible) setEnableBronzeMedalMatch(false);
     }, [bronzeMedalEligible]);
 
     useEffect(() => {
-      if (!thirdFourthEligible) setEnableThirdAndFourthPlaceBracket(false);
-    }, [thirdFourthEligible]);
+      if (!thirdFourthToggleEnabled) setEnableThirdAndFourthPlaceBracket(false);
+    }, [thirdFourthToggleEnabled]);
 
     const handleAddPlayer = () => {
       if (players.length >= 48) return;
@@ -294,6 +398,35 @@ export default function CreateTournament() {
         <div>
           <h1 className="text-3xl font-display font-bold tracking-tight">Create New Tournament</h1>
           <p className="text-muted-foreground mt-1">Configure your tournament format and add players.</p>
+          {templateLoading && (
+            <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Loading tournament settings...
+            </div>
+          )}
+          {copiedFromName && (
+            <div
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/20 bg-primary/5 px-3.5 py-2.5 text-xs"
+              data-testid="banner-copied-from"
+            >
+              <div className="flex items-center gap-2 text-foreground">
+                <Copy className="w-3.5 h-3.5 text-primary shrink-0" />
+                <span>
+                  Settings copied from <span className="font-semibold">{copiedFromName}</span>. Name, date, and players start blank.
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={handleClearCopiedTemplate}
+                data-testid="button-clear-copied-template"
+              >
+                Reset to defaults
+              </Button>
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-8">
@@ -455,7 +588,7 @@ export default function CreateTournament() {
                         <div className="flex items-center justify-between gap-4">
                           <Label
                             htmlFor="enableThirdAndFourthPlaceBracket"
-                            className={thirdFourthEligible
+                            className={thirdFourthToggleEnabled
                               ? "cursor-pointer"
                               : "cursor-not-allowed text-muted-foreground"}
                           >
@@ -470,7 +603,7 @@ export default function CreateTournament() {
                                 setEnableThirdPlaceBracket(false);
                               }
                             }}
-                            disabled={!thirdFourthEligible}
+                            disabled={!thirdFourthToggleEnabled}
                             data-testid="toggle-third-fourth-place-bracket"
                           />
                         </div>
@@ -537,7 +670,7 @@ export default function CreateTournament() {
                     )}
 
                     {type === "MULTI_STAGE" &&
-                      thirdFourthEligible &&
+                      thirdFourthToggleEnabled &&
                       enableThirdAndFourthPlaceBracket && (
                       <div className="space-y-3 border rounded-xl p-3 bg-amber-50/50 dark:bg-amber-950/20 border-amber-200/60 dark:border-amber-800/40">
                         <Label className="text-sm font-semibold text-amber-800 dark:text-amber-300">

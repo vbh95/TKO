@@ -49,6 +49,11 @@ import {
   isThirdFourthPlaceEligible,
   isThirdFourthPlaceRound,
 } from "@shared/third-fourth-place-bracket";
+import {
+  extractReusableTournamentConfig,
+  hasTournamentBegun,
+  validateAndNormalizeTournamentConfig,
+} from "@shared/tournament-config";
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -2028,7 +2033,37 @@ export async function registerRoutes(
       effectiveBoardNumber: getEffectiveMatchBoardNumber(match, matches, groups, tournament.settings as TournamentSettings | undefined),
     }));
 
-    res.json({ tournament, players, groups, matches: matchesWithBoards, groupMemberships, ownerName: ownerUser?.name || '', isOwner, isCollaborator, isSuperUserViewing, playerWinningLegDarts, tournamentsAttended });
+    const hasBegun = hasTournamentBegun(tournament, matches);
+    res.json({ tournament, players, groups, matches: matchesWithBoards, groupMemberships, ownerName: ownerUser?.name || '', isOwner, isCollaborator, isSuperUserViewing, playerWinningLegDarts, tournamentsAttended, hasBegun });
+  });
+
+  app.get('/api/tournaments/:id/template', isAuthenticated, async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      if (isNaN(id)) return res.status(400).json({ message: "Invalid tournament id" });
+      const tournament = await storage.getTournament(id);
+      if (!tournament) return res.status(404).json({ message: "Tournament not found" });
+
+      const userId = (req.user as any).id;
+      const isSuperUser = !!(req.user as any).isSuperUser;
+      const authorized = await isAuthorizedForTournament(tournament, userId, isSuperUser);
+      if (!authorized) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+
+      let availableLeagueId: number | null = null;
+      if (tournament.leagueId) {
+        const league = await storage.getLeague(tournament.leagueId);
+        if (league && league.userId === userId) {
+          availableLeagueId = league.id;
+        }
+      }
+
+      res.json(extractReusableTournamentConfig(tournament, availableLeagueId));
+    } catch (err) {
+      console.error("Failed to fetch tournament template:", err);
+      res.status(500).json({ message: "Failed to load tournament settings" });
+    }
   });
 
   app.post(api.tournaments.create.path, isAuthenticated, async (req, res) => {
@@ -2043,94 +2078,15 @@ export async function registerRoutes(
         }
       }
 
-      if (input.type === "MULTI_STAGE" && input.settings?.enableThirdPlaceBracket) {
-        const groupCount = Number(input.settings.groupCount || 0);
-        if (!Number.isInteger(groupCount) || groupCount < 2) {
-          return res.status(400).json({
-            message: "The 3rd-place consolation bracket requires at least two groups.",
-          });
-        }
-        const playersPerGroup = Math.ceil(input.playerNames.length / groupCount);
-        const everyGroupHasThirdPlaceCandidate = Array.from(
-          { length: groupCount },
-          (_, groupIndex) => Math.max(0, Math.min(
-            playersPerGroup,
-            input.playerNames.length - groupIndex * playersPerGroup,
-          )),
-        ).every(playerCount => playerCount >= 3);
-        if (!everyGroupHasThirdPlaceCandidate) {
-          return res.status(400).json({
-            message: "Each group needs at least three players for the 3rd-place consolation bracket.",
-          });
-        }
-      }
-
-      if (
-        input.settings?.enableThirdPlaceBracket &&
-        input.settings?.enableThirdAndFourthPlaceBracket
-      ) {
-        return res.status(400).json({
-          message: "Only one consolation bracket can be enabled for a tournament.",
-        });
-      }
-
-      if (input.settings?.enableThirdAndFourthPlaceBracket) {
-        const groupCount = Number(input.settings.groupCount || 0);
-        if (!isThirdFourthPlaceEligible(
-          input.type,
-          input.playerNames.length,
-          groupCount,
-          Number(input.settings.promotedPerGroup ?? 2),
-        )) {
-          return res.status(400).json({
-            message: "The 3rd & 4th place bracket requires 2–8 groups with at least four players in every group and the top two players qualifying for the main knockout.",
-          });
-        }
-        const supportedBestOf = [1, 3, 5, 7, 9, 11];
-        const thirdFourthBestOf = input.settings.thirdAndFourthPlaceBestOfByRound;
-        if (thirdFourthBestOf && Object.values(thirdFourthBestOf).some(
-          value => value !== undefined && !supportedBestOf.includes(value),
-        )) {
-          return res.status(400).json({
-            message: "3rd & 4th place match lengths must use a supported Best of value.",
-          });
-        }
-      }
-
-      if (input.settings?.enableBronzeMedalMatch) {
-        const groupCount = Number(input.settings.groupCount || 0);
-        const promotedPerGroup = Number(input.settings.promotedPerGroup || 2);
-        const knockoutPlayers = getMainKnockoutQualifierCount(
-          input.type,
-          input.playerNames.length,
-          groupCount,
-          promotedPerGroup,
-        );
-        if (
-          knockoutPlayers < 4 ||
-          (input.settings.bronzeMedalBestOf !== undefined &&
-            ![1, 3, 5, 7, 9, 11, 21].includes(input.settings.bronzeMedalBestOf))
-        ) {
-          return res.status(400).json({
-            message: "The Bronze Medal Match requires a main knockout with two semifinals.",
-          });
-        }
-      }
-
-      // Enforce automatic internal points versioning server-side whenever either
-      // consolation bracket format is enabled, independent of league association.
-      const usesConsolationBracket = !!(
-        input.settings?.enableThirdPlaceBracket ||
-        input.settings?.enableThirdAndFourthPlaceBracket
+      const validatedConfig = validateAndNormalizeTournamentConfig(
+        input.type,
+        input.settings as TournamentSettings | undefined,
+        input.playerNames.length,
       );
-      const persistedSettings: TournamentSettings = {
-        ...(input.settings || {}),
-      };
-      if (usesConsolationBracket) {
-        persistedSettings.consolationPointsPolicy = "v2";
-      } else {
-        delete persistedSettings.consolationPointsPolicy;
+      if (!validatedConfig.ok) {
+        return res.status(400).json({ message: validatedConfig.message });
       }
+      const persistedSettings = validatedConfig.settings;
 
       const tournament = await storage.createTournament({
         name: input.name,
@@ -2188,6 +2144,81 @@ export async function registerRoutes(
 
      const updated = await storage.updateTournament(id, req.body);
      res.json(updated);
+  });
+
+  app.put('/api/tournaments/:id/configuration', isAuthenticated, async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      if (isNaN(id)) return res.status(400).json({ message: "Invalid tournament id" });
+      const tournament = await storage.getTournament(id);
+      if (!tournament) return res.status(404).json({ message: "Tournament not found" });
+
+      const userId = (req.user as any).id;
+      if (tournament.userId !== userId) {
+        return res.status(401).json({ message: "Only the tournament owner can edit tournament configuration" });
+      }
+
+      const [existingPlayers, existingMatches] = await Promise.all([
+        storage.getPlayersByTournamentId(id),
+        storage.getMatchesByTournamentId(id),
+      ]);
+
+      if (hasTournamentBegun(tournament, existingMatches)) {
+        return res.status(400).json({
+          message: "Tournament configuration cannot be changed after matches have begun.",
+        });
+      }
+
+      const nextType = typeof req.body?.type === "string" ? req.body.type : tournament.type;
+      const rawSettings = (req.body?.settings && typeof req.body.settings === "object")
+        ? (req.body.settings as TournamentSettings)
+        : ((tournament.settings || {}) as TournamentSettings);
+
+      const validated = validateAndNormalizeTournamentConfig(
+        nextType,
+        rawSettings,
+        existingPlayers.length,
+      );
+      if (!validated.ok) {
+        return res.status(400).json({ message: validated.message });
+      }
+
+      const updatePayload: Record<string, any> = {
+        type: nextType,
+        settings: validated.settings,
+      };
+      if (typeof req.body?.name === "string" && req.body.name.trim()) {
+        updatePayload.name = req.body.name.trim();
+      }
+      if (req.body?.eventDate !== undefined) {
+        updatePayload.eventDate = req.body.eventDate || null;
+      }
+      if (req.body?.leagueId !== undefined) {
+        if (req.body.leagueId === null) {
+          updatePayload.leagueId = null;
+        } else {
+          const league = await storage.getLeague(Number(req.body.leagueId));
+          if (!league || league.userId !== userId) {
+            return res.status(400).json({ message: "League not found" });
+          }
+          updatePayload.leagueId = league.id;
+        }
+      }
+
+      await storage.updateTournament(id, updatePayload);
+      clearLiveScoringForTournament(id);
+      await storage.resetTournamentData(id);
+
+      const orderedPlayers = [...existingPlayers].sort((a, b) => a.id - b.id);
+      await generateMatches(id, orderedPlayers, nextType, validated.settings);
+
+      const finalTournament = await storage.getTournament(id);
+      emitTournamentUpdate(id, finalTournament?.shareToken || null, finalTournament);
+      res.json({ tournament: finalTournament, hasBegun: false });
+    } catch (err) {
+      console.error("Pre-start tournament configuration update error:", err);
+      res.status(500).json({ message: "Failed to update tournament configuration" });
+    }
   });
 
   app.post('/api/tournaments/:id/reset', isAuthenticated, async (req, res) => {
