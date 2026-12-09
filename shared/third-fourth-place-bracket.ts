@@ -1,3 +1,5 @@
+import { getBalancedGroupSizes } from "./bye-utils";
+
 export const THIRD_FOURTH_PLACE_PREFIX = "T34_";
 
 export type ThirdFourthRound = {
@@ -173,13 +175,7 @@ export function isThirdFourthPlaceEligible(
     return false;
   }
 
-  const playersPerGroup = Math.ceil(playerCount / groupCount);
-  return Array.from({ length: groupCount }, (_, groupIndex) =>
-    Math.max(0, Math.min(
-      playersPerGroup,
-      playerCount - groupIndex * playersPerGroup,
-    )),
-  ).every(groupSize => groupSize >= 4);
+  return getBalancedGroupSizes(playerCount, groupCount).every(groupSize => groupSize >= 4);
 }
 
 export function getThirdFourthPlaceBoardNumber(

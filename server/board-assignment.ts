@@ -136,15 +136,22 @@ export function getDefaultMatchBoardNumber(
 }
 
 export function getEffectiveMatchBoardNumber(
-  match: ScheduledMatch,
+  match: ScheduledMatch & { winnerId?: number | null },
   matches: ScheduledMatch[],
   groups: ScheduledGroup[],
   settings: TournamentSettings | undefined,
+  byePlayerIds?: ReadonlySet<number>,
 ): number | null {
+  const involvesBye = Boolean(
+    byePlayerIds &&
+    ((match.playerAId != null && byePlayerIds.has(match.playerAId)) ||
+      (match.playerBId != null && byePlayerIds.has(match.playerBId))),
+  );
+  if (involvesBye) return null;
   if (
-    isThirdFourthPlaceRound(match.roundKey) &&
     match.status === "COMPLETED" &&
-    Boolean(match.playerAId) !== Boolean(match.playerBId)
+    (Boolean(match.playerAId) !== Boolean(match.playerBId) ||
+      (match.playerAId == null && match.playerBId == null && match.winnerId == null))
   ) {
     return null;
   }

@@ -122,6 +122,7 @@ export const players = pgTable("players", {
   tournamentId: integer("tournament_id").notNull().references(() => tournaments.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   seed: integer("seed"), // Optional seeding order
+  isBye: boolean("is_bye").notNull().default(false),
 });
 
 export const insertPlayerSchema = createInsertSchema(players).omit({ id: true });
@@ -324,6 +325,8 @@ export type InsertBoardSession = z.infer<typeof insertBoardSessionSchema>;
 
 // === API DTOs ===
 export type TournamentSettings = {
+  targetCapacity?: number;
+  randomizeSeeds?: boolean;
   groupCount?: number;
   groupBestOf?: number;
   knockoutBestOf?: number;

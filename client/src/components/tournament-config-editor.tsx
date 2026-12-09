@@ -9,10 +9,16 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
 import { isThirdFourthPlaceEligible } from "@shared/third-fourth-place-bracket";
+import {
+  MAX_TOURNAMENT_CAPACITY,
+  MIN_TOURNAMENT_CAPACITY,
+  formatGroupSizeSummary,
+  getBalancedGroupSizes,
+} from "@shared/bye-utils";
 import type { Tournament, TournamentSettings } from "@shared/schema";
 
 interface PreStartConfigEditorProps {
-  tournament: Pick<Tournament, "id" | "name" | "type" | "settings" | "eventDate" | "leagueId">;
+  tournament: Pick<Tournament, "id" | "name" | "type" | "status" | "settings" | "eventDate" | "leagueId">;
   playerCount: number;
   hasBegun: boolean;
   onSaved?: () => void;
@@ -26,8 +32,15 @@ export function PreStartConfigEditor({
 }: PreStartConfigEditorProps) {
   const { toast } = useToast();
   const initialSettings = (tournament.settings || {}) as TournamentSettings;
+  const initialCapacity = Math.max(
+    MIN_TOURNAMENT_CAPACITY,
+    initialSettings.targetCapacity ?? Math.max(playerCount, 8),
+  );
 
   const [type, setType] = useState(tournament.type);
+  const [targetCapacity, setTargetCapacity] = useState(initialCapacity);
+  const [randomizeSeeds, setRandomizeSeeds] = useState(initialSettings.randomizeSeeds ?? true);
+  const [eventDate, setEventDate] = useState(tournament.eventDate || "");
   const [groupCount, setGroupCount] = useState(initialSettings.groupCount || 1);
   const [groupBestOf, setGroupBestOf] = useState(initialSettings.groupBestOf || 3);
   const [knockoutBestOf, setKnockoutBestOf] = useState(initialSettings.knockoutBestOf || 5);
@@ -75,6 +88,9 @@ export function PreStartConfigEditor({
   useEffect(() => {
     const s = (tournament.settings || {}) as TournamentSettings;
     setType(tournament.type);
+    setTargetCapacity(Math.max(MIN_TOURNAMENT_CAPACITY, s.targetCapacity ?? Math.max(playerCount, 8)));
+    setRandomizeSeeds(s.randomizeSeeds ?? true);
+    setEventDate(tournament.eventDate || "");
     setGroupCount(s.groupCount || 1);
     setGroupBestOf(s.groupBestOf || 3);
     setKnockoutBestOf(s.knockoutBestOf || 5);
@@ -105,7 +121,7 @@ export function PreStartConfigEditor({
 
   const hasGroups = type === "ROUND_ROBIN" || type === "MULTI_STAGE";
   const hasKnockout = type === "KNOCKOUT" || type === "DOUBLE_ELIMINATION" || type === "MULTI_STAGE";
-  const koPlayerCount = type === "MULTI_STAGE" ? groupCount * 2 : playerCount;
+  const koPlayerCount = type === "MULTI_STAGE" ? groupCount * 2 : targetCapacity;
   const koNextPow2 = (n: number) => {
     let p = 1;
     while (p < n) p *= 2;
@@ -115,9 +131,16 @@ export function PreStartConfigEditor({
   const showR16 = (type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 16;
   const showQF = type === "DOUBLE_ELIMINATION" || ((type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 8);
   const showSF = type === "DOUBLE_ELIMINATION" || ((type === "KNOCKOUT" || type === "MULTI_STAGE") && koTotalSlots >= 4);
-  const mainKnockoutQualifierCount = getMainKnockoutQualifierCount(type, playerCount, groupCount);
+  const mainKnockoutQualifierCount = getMainKnockoutQualifierCount(type, targetCapacity, groupCount);
   const bronzeMedalEligible = mainKnockoutQualifierCount >= 4 && showSF;
-  const thirdFourthEligible = isThirdFourthPlaceEligible(type, playerCount, groupCount, 2);
+  const thirdPlaceEligible =
+    type === "MULTI_STAGE" &&
+    groupCount >= 2 &&
+    getBalancedGroupSizes(targetCapacity, groupCount).every(size => size >= 3);
+  const thirdFourthEligible = isThirdFourthPlaceEligible(type, targetCapacity, groupCount, 2);
+  const capacityTooSmall = targetCapacity < playerCount;
+  const groupSizeSummary = hasGroups ? formatGroupSizeSummary(targetCapacity, groupCount) : "";
+  const isNotStarted = tournament.status === "NOT_STARTED";
   const showTpQF = groupCount >= 5;
   const showTpSF = groupCount >= 3;
   const showT34R16 = groupCount >= 5;
@@ -147,6 +170,8 @@ export function PreStartConfigEditor({
   }
 
   const buildSettings = (): TournamentSettings => ({
+    targetCapacity,
+    randomizeSeeds,
     groupCount: hasGroups ? groupCount : undefined,
     groupBestOf: hasGroups ? groupBestOf : undefined,
     knockoutBestOf: type === "KNOCKOUT" || type === "DOUBLE_ELIMINATION" ? knockoutBestOf : undefined,
@@ -207,17 +232,28 @@ export function PreStartConfigEditor({
   });
 
   const handleSave = async () => {
+    if (capacityTooSmall) {
+      toast({
+        title: "Capacity too small",
+        description: `Capacity (${targetCapacity}) cannot be less than the ${playerCount} already registered players.`,
+        variant: "destructive",
+      });
+      return;
+    }
     setSaving(true);
     try {
       await apiRequest("PUT", `/api/tournaments/${tournament.id}/configuration`, {
         type,
+        eventDate: eventDate || null,
         settings: buildSettings(),
       });
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournament.id] });
       toast({
         title: "Configuration updated",
-        description: `Groups and fixtures have been regenerated for your ${playerCount} registered players.`,
+        description: isNotStarted
+          ? `Configuration saved. Your ${playerCount} registered player${playerCount === 1 ? "" : "s"} have been kept.`
+          : `Groups and fixtures have been regenerated for your ${playerCount} registered players.`,
       });
       setShowConfirm(false);
       onSaved?.();
@@ -239,6 +275,51 @@ export function PreStartConfigEditor({
         <p className="text-xs text-muted-foreground">
           No matches have started yet. You can adjust any format or bracket setting below — your {playerCount} registered players will be kept.
         </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label htmlFor="prestart-capacity" className="text-xs">Number of Players (Capacity)</Label>
+          <Input
+            id="prestart-capacity"
+            type="number"
+            min={Math.max(MIN_TOURNAMENT_CAPACITY, playerCount)}
+            max={MAX_TOURNAMENT_CAPACITY}
+            value={targetCapacity}
+            onChange={(e) => {
+              const val = parseInt(e.target.value, 10);
+              if (!isNaN(val)) setTargetCapacity(Math.max(MIN_TOURNAMENT_CAPACITY, Math.min(MAX_TOURNAMENT_CAPACITY, val)));
+            }}
+            className="h-9"
+            data-testid="input-prestart-capacity"
+          />
+          {capacityTooSmall ? (
+            <p className="text-[11px] text-destructive">
+              Cannot be lower than {playerCount} registered players.
+            </p>
+          ) : groupSizeSummary ? (
+            <p className="text-[11px] text-muted-foreground">{groupSizeSummary}</p>
+          ) : null}
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="prestart-event-date" className="text-xs">Tournament Date</Label>
+          <Input
+            id="prestart-event-date"
+            type="date"
+            value={eventDate}
+            onChange={(e) => setEventDate(e.target.value)}
+            className="h-9"
+            data-testid="input-prestart-event-date"
+          />
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between border rounded-xl px-3 py-2.5">
+        <div className="space-y-0.5">
+          <Label className="text-xs font-medium">Randomise Seeds</Label>
+          <p className="text-[11px] text-muted-foreground">Shuffle player order when the tournament starts</p>
+        </div>
+        <Switch checked={randomizeSeeds} onCheckedChange={setRandomizeSeeds} data-testid="toggle-prestart-randomize" />
       </div>
 
       <div className="space-y-1.5">

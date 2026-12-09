@@ -10,6 +10,12 @@ import {
   isConsolationRound,
   isThirdFourthPlaceRound,
 } from "@shared/third-fourth-place-bracket";
+import {
+  formatGroupSizeSummary,
+  getEffectiveTournamentCapacity,
+  isByePlayer,
+  validateAttendanceForStart,
+} from "@shared/bye-utils";
 import { LayoutShell } from "@/components/layout-shell";
 import { MatchScoreInput } from "@/components/match-score-input";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -46,7 +52,10 @@ import {
   Unlock,
   Link as LinkIcon,
   Monitor,
-  ShieldAlert
+  ShieldAlert,
+  Play,
+  ArrowUp,
+  ArrowDown
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -452,12 +461,24 @@ export default function TournamentDetail() {
     enabled: !!tournamentId,
   });
 
+  const [newPlayerName, setNewPlayerName] = useState("");
+  const [isAddingPlayer, setIsAddingPlayer] = useState(false);
+  const [isBulkAddOpen, setIsBulkAddOpen] = useState(false);
+  const [bulkAddInput, setBulkAddInput] = useState("");
+  const [isStartDialogOpen, setIsStartDialogOpen] = useState(false);
+  const [isStartingTournament, setIsStartingTournament] = useState(false);
+  const [activeTab, setActiveTab] = useState<string | null>(null);
+
   useEffect(() => {
     if (data?.tournament) {
       setRenameName(data.tournament.name);
       setSelectedLeagueId(data.tournament.leagueId?.toString() || "none");
+      if (activeTab === null) {
+        const isNotStarted = data.tournament.status === "NOT_STARTED" && !data.tournament.isLegacy;
+        setActiveTab(isNotStarted ? "players" : "live");
+      }
     }
-  }, [data?.tournament]);
+  }, [data?.tournament, activeTab]);
 
   const addCollaboratorMutation = useMutation({
     mutationFn: async (email: string) => {
@@ -550,13 +571,112 @@ export default function TournamentDetail() {
     );
   }
 
-  const { tournament, players, matches, groups, groupMemberships = [], ownerName = '', isOwner = true, isCollaborator = false, isSuperUserViewing = false, playerWinningLegDarts = {}, tournamentsAttended = {} } = data as any;
+  const { tournament, players, matches, groups, groupMemberships = [], ownerName = '', isOwner = true, isCollaborator = false, isSuperUserViewing = false, playerWinningLegDarts = {}, playerRecordedWinningLegs = {}, tournamentsAttended = {} } = data as any;
+
+  const realPlayers = (players as Player[]).filter((p: any) => !isByePlayer(p));
+  const byePlayers = (players as Player[]).filter((p: any) => isByePlayer(p));
+  const isPreStart = tournament.status === "NOT_STARTED" && !tournament.isLegacy;
+  const targetCapacity = getEffectiveTournamentCapacity(tournament, realPlayers.length);
+  const unfilledPositions = Math.max(0, targetCapacity - realPlayers.length);
+  const startValidation = validateAttendanceForStart(
+    tournament.type,
+    tournament.settings as any,
+    realPlayers.length,
+    targetCapacity,
+  );
+  const orderedPreStartPlayers = [...realPlayers].sort((a, b) => {
+    const seedA = a.seed ?? Number.MAX_SAFE_INTEGER;
+    const seedB = b.seed ?? Number.MAX_SAFE_INTEGER;
+    if (seedA !== seedB) return seedA - seedB;
+    return a.id - b.id;
+  });
 
   const augmentedPlayers = (players as any[]).map((p: any) => ({
     ...p,
     winningLegDarts: playerWinningLegDarts[p.id] ?? null,
+    recordedWinningLegs: playerRecordedWinningLegs[p.id] ?? null,
     tournamentsAttended: tournamentsAttended[p.name?.replace(/\s+/g, ' ').toLowerCase().trim()] ?? 0,
   }));
+
+  const handleAddSinglePlayer = async () => {
+    const trimmed = newPlayerName.trim();
+    if (!trimmed) return;
+    setIsAddingPlayer(true);
+    try {
+      await apiRequest("POST", `/api/tournaments/${tournamentId}/players`, { name: trimmed });
+      setNewPlayerName("");
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+      toast({ title: "Player Registered", description: `${trimmed} has been added.` });
+    } catch (err: any) {
+      toast({ title: "Could not add player", description: err?.message || "Failed to register player.", variant: "destructive" });
+    } finally {
+      setIsAddingPlayer(false);
+    }
+  };
+
+  const handleBulkAddPlayers = async () => {
+    const names = bulkAddInput.split("\n").map(n => n.trim()).filter(n => n.length > 0);
+    if (names.length === 0) return;
+    setIsAddingPlayer(true);
+    try {
+      await apiRequest("POST", `/api/tournaments/${tournamentId}/players/bulk`, {
+        players: names.map(name => ({ name })),
+        replace: false,
+      });
+      setBulkAddInput("");
+      setIsBulkAddOpen(false);
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+      toast({ title: "Players Added", description: `${names.length} player${names.length === 1 ? "" : "s"} registered.` });
+    } catch (err: any) {
+      toast({ title: "Could not add players", description: err?.message || "Failed to register players.", variant: "destructive" });
+    } finally {
+      setIsAddingPlayer(false);
+    }
+  };
+
+  const handleSwapPlayerSeed = async (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= orderedPreStartPlayers.length) return;
+    const current = orderedPreStartPlayers[index];
+    const neighbor = orderedPreStartPlayers[targetIdx];
+    const currentSeed = current.seed ?? index + 1;
+    const neighborSeed = neighbor.seed ?? targetIdx + 1;
+    try {
+      await Promise.all([
+        apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${current.id}`, { seed: neighborSeed }),
+        apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${neighbor.id}`, { seed: currentSeed }),
+      ]);
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+    } catch {
+      toast({ title: "Error", description: "Failed to reorder players.", variant: "destructive" });
+    }
+  };
+
+  const handleStartTournament = async () => {
+    setIsStartingTournament(true);
+    try {
+      const res = await apiRequest("POST", `/api/tournaments/${tournamentId}/start`, {});
+      const result = await res.json();
+      setIsStartDialogOpen(false);
+      setActiveTab("live");
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
+      toast({
+        title: "Tournament Started",
+        description: result.byeCount > 0
+          ? `Started with ${result.realPlayerCount} players and ${result.byeCount} automatic BYE${result.byeCount === 1 ? "" : "s"}.`
+          : `Started with ${result.realPlayerCount} players.`,
+      });
+    } catch (err: any) {
+      toast({
+        title: "Could not start tournament",
+        description: err?.message || "Failed to start tournament.",
+        variant: "destructive",
+      });
+    } finally {
+      setIsStartingTournament(false);
+    }
+  };
 
   const withSuperUserConfirm = (label: string, fn: () => void) => {
     if (isSuperUserViewing) {
@@ -574,7 +694,7 @@ export default function TournamentDetail() {
     toast({ title: "Link copied to clipboard" });
   };
 
-  const maxPlayers = players.length;
+  const maxPlayers = targetCapacity;
 
   const handleBulkUpdate = () => {
     const names = bulkInput.split("\n").map(n => n.trim()).filter(n => n !== "");
@@ -1537,7 +1657,95 @@ export default function TournamentDetail() {
           </div>
         </div>
 
-        <Tabs defaultValue="live" className="space-y-6">
+        {isPreStart && (
+          <Card className="border-primary/30 bg-primary/5" data-testid="banner-prestart-tournament">
+            <CardContent className="py-4 px-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Badge variant="outline" className="bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 font-semibold">
+                    Pre-Start Setup
+                  </Badge>
+                  <span className="text-sm font-semibold text-foreground" data-testid="text-prestart-capacity-pill">
+                    {realPlayers.length} / {targetCapacity} Players Registered
+                  </span>
+                  {unfilledPositions > 0 && (
+                    <span className="text-xs text-muted-foreground">
+                      ({unfilledPositions} unfilled → {unfilledPositions} automatic BYE{unfilledPositions === 1 ? "" : "s"} if started now)
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Register players in the Players tab or edit format settings anytime before starting. No matches or boards are assigned until you click Start Tournament.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 w-full md:w-auto">
+                <Button
+                  size="sm"
+                  className="gap-2 w-full md:w-auto"
+                  onClick={() => setIsStartDialogOpen(true)}
+                  disabled={!startValidation.ok}
+                  data-testid="button-open-start-tournament"
+                >
+                  <Play className="w-4 h-4" />
+                  Start Tournament
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        <Dialog open={isStartDialogOpen} onOpenChange={setIsStartDialogOpen}>
+          <DialogContent className="sm:max-w-[460px]" data-testid="dialog-start-tournament">
+            <DialogHeader>
+              <DialogTitle>Start Tournament?</DialogTitle>
+              <DialogDescription>
+                Review attendance and automatic BYE allocations before generating final groups and fixtures.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3 py-2">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-lg border p-3 bg-muted/30">
+                  <p className="text-xs text-muted-foreground">Capacity</p>
+                  <p className="text-xl font-bold" data-testid="text-start-summary-capacity">{targetCapacity}</p>
+                </div>
+                <div className="rounded-lg border p-3 bg-muted/30">
+                  <p className="text-xs text-muted-foreground">Registered</p>
+                  <p className="text-xl font-bold text-green-600 dark:text-green-400" data-testid="text-start-summary-real">{realPlayers.length}</p>
+                </div>
+                <div className="rounded-lg border p-3 bg-muted/30">
+                  <p className="text-xs text-muted-foreground">Required BYEs</p>
+                  <p className="text-xl font-bold text-amber-600 dark:text-amber-400" data-testid="text-start-summary-byes">{unfilledPositions}</p>
+                </div>
+              </div>
+              {unfilledPositions > 0 ? (
+                <p className="text-xs text-muted-foreground rounded-lg border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 p-3">
+                  {unfilledPositions} BYE placeholder{unfilledPositions === 1 ? "" : "s"} will be distributed evenly across groups. All real-player vs BYE fixtures will be automatically completed using the configured match format before real play begins.
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground rounded-lg border bg-muted/20 p-3">
+                  Full attendance reached ({realPlayers.length} / {targetCapacity}). No BYE placeholders are required.
+                </p>
+              )}
+              {!startValidation.ok && (
+                <p className="text-xs text-destructive font-medium">{startValidation.message}</p>
+              )}
+            </div>
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => setIsStartDialogOpen(false)}>Cancel</Button>
+              <Button
+                onClick={handleStartTournament}
+                disabled={isStartingTournament || !startValidation.ok}
+                className="gap-2"
+                data-testid="button-confirm-start-tournament"
+              >
+                {isStartingTournament ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+                Confirm &amp; Start
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <Tabs value={activeTab ?? (isPreStart ? "players" : "live")} onValueChange={setActiveTab} className="space-y-6">
           <TabsList className={cn("grid w-full", tabCount === 6 ? "lg:w-[720px] grid-cols-6" : tabCount === 5 ? "lg:w-[600px] grid-cols-5" : "lg:w-[600px] grid-cols-4")}>
             <TabsTrigger value="live" data-testid="tab-live" className="gap-1.5">
               <Radio className="w-3.5 h-3.5" />
@@ -1877,7 +2085,271 @@ export default function TournamentDetail() {
           )}
 
           <TabsContent value="players">
-            {(() => {
+            {isPreStart ? (
+              <div className="space-y-6" data-testid="prestart-players-workspace">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">Configured Capacity</p>
+                      <p className="text-2xl font-bold mt-1" data-testid="stat-configured-capacity">{targetCapacity}</p>
+                      {(tournament.type === "ROUND_ROBIN" || tournament.type === "MULTI_STAGE") && settings.groupCount && (
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          {formatGroupSizeSummary(targetCapacity, settings.groupCount)}
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">Registered Players</p>
+                      <p className="text-2xl font-bold text-green-600 dark:text-green-400 mt-1" data-testid="stat-registered-players">
+                        {realPlayers.length}
+                      </p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">Unfilled Positions</p>
+                      <p className="text-2xl font-bold text-muted-foreground mt-1" data-testid="stat-unfilled-positions">
+                        {unfilledPositions}
+                      </p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">BYEs If Started Now</p>
+                      <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 mt-1" data-testid="stat-required-byes">
+                        {unfilledPositions}
+                      </p>
+                    </CardContent>
+                  </Card>
+                </div>
+
+                <Card>
+                  <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <CardTitle className="flex items-center gap-2">
+                        <Users className="w-5 h-5 text-primary" />
+                        Player Registration
+                      </CardTitle>
+                      <p className="text-xs text-muted-foreground mt-1">
+                        Add, rename, seed, or remove players before starting. Unfilled positions stay provisional until you start the tournament.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Dialog open={isBulkAddOpen} onOpenChange={setIsBulkAddOpen}>
+                        <DialogTrigger asChild>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="gap-2"
+                            disabled={unfilledPositions <= 0}
+                            data-testid="button-open-bulk-add"
+                          >
+                            <UserPlus className="w-4 h-4" />
+                            Bulk Paste Players
+                          </Button>
+                        </DialogTrigger>
+                        <DialogContent className="sm:max-w-[500px]">
+                          <DialogHeader>
+                            <DialogTitle>Bulk Add Players</DialogTitle>
+                            <DialogDescription>
+                              Paste player names below, one per line. Up to {unfilledPositions} more player{unfilledPositions === 1 ? "" : "s"} can be added (capacity: {targetCapacity}).
+                            </DialogDescription>
+                          </DialogHeader>
+                          <div className="py-3">
+                            <Textarea
+                              value={bulkAddInput}
+                              onChange={(e) => setBulkAddInput(e.target.value)}
+                              className="min-h-[220px] font-mono"
+                              placeholder={"Player 1\nPlayer 2\nPlayer 3"}
+                              data-testid="textarea-bulk-add-players"
+                            />
+                          </div>
+                          <DialogFooter>
+                            <Button variant="ghost" onClick={() => setIsBulkAddOpen(false)}>Cancel</Button>
+                            <Button
+                              onClick={handleBulkAddPlayers}
+                              disabled={isAddingPlayer || !bulkAddInput.trim()}
+                              data-testid="button-confirm-bulk-add"
+                            >
+                              {isAddingPlayer && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                              Add Players
+                            </Button>
+                          </DialogFooter>
+                        </DialogContent>
+                      </Dialog>
+
+                      <Button
+                        size="sm"
+                        className="gap-2"
+                        onClick={() => setIsStartDialogOpen(true)}
+                        disabled={!startValidation.ok}
+                        data-testid="button-players-tab-start"
+                      >
+                        <Play className="w-4 h-4" />
+                        Start Tournament
+                      </Button>
+                    </div>
+                  </CardHeader>
+
+                  <CardContent className="space-y-4">
+                    {unfilledPositions > 0 ? (
+                      <div className="flex gap-2">
+                        <Input
+                          placeholder="Enter player name..."
+                          value={newPlayerName}
+                          onChange={(e) => setNewPlayerName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddSinglePlayer();
+                            }
+                          }}
+                          className="flex-1"
+                          data-testid="input-register-player-name"
+                        />
+                        <Button
+                          onClick={handleAddSinglePlayer}
+                          disabled={isAddingPlayer || !newPlayerName.trim()}
+                          className="gap-1.5"
+                          data-testid="button-register-player"
+                        >
+                          {isAddingPlayer ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                          Add Player
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 px-3.5 py-2.5 text-xs">
+                        <span className="text-foreground">
+                          Tournament is at full capacity ({realPlayers.length} / {targetCapacity} players). Need more spots?
+                        </span>
+                        {isOwner && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 text-xs"
+                            onClick={() => setIsSettingsDialogOpen(true)}
+                            data-testid="button-increase-capacity-from-players"
+                          >
+                            Increase Capacity in Settings
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
+                    {orderedPreStartPlayers.length === 0 ? (
+                      <div className="text-center py-10 border border-dashed rounded-xl text-muted-foreground space-y-2" data-testid="empty-prestart-players">
+                        <Users className="w-8 h-8 mx-auto opacity-40" />
+                        <p className="text-sm font-medium text-foreground">No players registered yet</p>
+                        <p className="text-xs">
+                          Add players above one by one or use Bulk Paste Players. You can register players anytime before the event.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border divide-y">
+                        {orderedPreStartPlayers.map((player: Player, idx: number) => (
+                          <div
+                            key={player.id}
+                            className="flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-muted/30 transition-colors"
+                            data-testid={`prestart-player-row-${player.id}`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0 flex-1">
+                              <span className="w-7 h-7 rounded-md bg-muted flex items-center justify-center font-mono text-xs font-semibold text-muted-foreground shrink-0">
+                                {idx + 1}
+                              </span>
+                              {editingPlayerId === player.id ? (
+                                <div className="flex items-center gap-1.5 flex-1 max-w-xs">
+                                  <Input
+                                    value={editingPlayerName}
+                                    onChange={(e) => setEditingPlayerName(e.target.value)}
+                                    onKeyDown={async (e) => {
+                                      if (e.key === "Enter" && editingPlayerName.trim()) {
+                                        await apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${player.id}`, { name: editingPlayerName.trim() });
+                                        queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+                                        setEditingPlayerId(null);
+                                        toast({ title: "Player Updated" });
+                                      }
+                                      if (e.key === "Escape") setEditingPlayerId(null);
+                                    }}
+                                    className="h-8 text-sm"
+                                    autoFocus
+                                  />
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-8 w-8"
+                                    onClick={async () => {
+                                      if (!editingPlayerName.trim()) return;
+                                      await apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${player.id}`, { name: editingPlayerName.trim() });
+                                      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+                                      setEditingPlayerId(null);
+                                      toast({ title: "Player Updated" });
+                                    }}
+                                  >
+                                    <Check className="w-4 h-4 text-green-600" />
+                                  </Button>
+                                </div>
+                              ) : (
+                                <span className="font-medium text-sm truncate">{player.name}</span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground"
+                                onClick={() => handleSwapPlayerSeed(idx, -1)}
+                                disabled={idx === 0}
+                                title="Move seed up"
+                                data-testid={`button-seed-up-${player.id}`}
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground"
+                                onClick={() => handleSwapPlayerSeed(idx, 1)}
+                                disabled={idx === orderedPreStartPlayers.length - 1}
+                                title="Move seed down"
+                                data-testid={`button-seed-down-${player.id}`}
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                                onClick={() => {
+                                  setEditingPlayerId(player.id);
+                                  setEditingPlayerName(player.name);
+                                }}
+                                title="Rename player"
+                                data-testid={`button-prestart-edit-${player.id}`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                onClick={() => handleDeletePlayer(player.id)}
+                                title="Remove player"
+                                data-testid={`button-prestart-delete-${player.id}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            ) : (() => {
               const isV2Policy = settings.consolationPointsPolicy === 'v2';
               const getPlayerBestRound = (playerId: number) => {
                 const roundPriority: Record<string, number> = { 'F': 5, 'SF': 4, 'QF': 3, 'R16': 2, 'R32': 1, 'group': 0 };
@@ -1996,7 +2468,7 @@ export default function TournamentDetail() {
                 return total;
               };
 
-              const playerResults = players.map((p: Player) => {
+              const playerResults = realPlayers.map((p: Player) => {
                 const { bestRound, wonFinal, bronzePlace } = getPlayerBestRound(p.id);
                 return {
                   ...p,
@@ -2071,7 +2543,7 @@ export default function TournamentDetail() {
               };
 
               const tpPlayerResults = hasConsolationBracket
-                ? players
+                ? realPlayers
                     .map((p: Player) => {
                       const { bestRound, wonTpFinal, inTp } = getTpPlayerBestRound(p.id);
                       return {
@@ -2414,7 +2886,7 @@ export default function TournamentDetail() {
           open={isSettingsDialogOpen}
           onOpenChange={setIsSettingsDialogOpen}
           tournament={tournament}
-          playerCount={players.length}
+          playerCount={realPlayers.length}
           hasBegun={(data as any)?.hasBegun ?? true}
           isOwner={isOwner}
           isCollaborator={isCollaborator}

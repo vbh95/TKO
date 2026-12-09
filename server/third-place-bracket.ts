@@ -5,6 +5,7 @@ import {
   isConsolationRound,
   isThirdFourthPlaceRound,
 } from "@shared/third-fourth-place-bracket";
+import { getLegsToWin } from "@shared/bye-utils";
 
 export type ThirdPlaceBracketMatch = {
   id: number;
@@ -27,7 +28,7 @@ export type ThirdPlaceMatchUpdate = {
 };
 
 export type ThirdPlaceGroup = { id: number };
-export type ThirdPlacePlayer = { id: number };
+export type ThirdPlacePlayer = { id: number; isBye?: boolean };
 export type ThirdPlaceMembership = { groupId: number; playerId: number };
 export type ThirdPlaceGroupMatch = {
   groupId: number | null;
@@ -241,13 +242,33 @@ export function getThirdFourthPlaceSeedUpdates(
 
   for (let i = 0; i < Math.min(firstRound.length, pairings.length); i++) {
     const pairing = pairings[i];
+    const groupAReady = (groupStandings[pairing.aGroupIdx]?.length ?? 0) > 0;
+    const groupBReady = pairing.bGroupIdx < 0 || (groupStandings[pairing.bGroupIdx]?.length ?? 0) > 0;
     const playerAId = groupStandings[pairing.aGroupIdx]?.[pairing.aPos + 2];
     const playerBId = pairing.bGroupIdx >= 0
       ? groupStandings[pairing.bGroupIdx]?.[pairing.bPos + 2]
       : undefined;
-    const isBye = pairing.bGroupIdx < 0;
-    if (isBye) {
-      if (playerAId === undefined) continue;
+    const isStructuralBye = pairing.bGroupIdx < 0;
+    const legsToWin = getLegsToWin(firstRound[i].bestOf || 1);
+
+    if (isStructuralBye) {
+      if (playerAId === undefined) {
+        if (groupAReady) {
+          updates.push({
+            matchId: firstRound[i].id,
+            updates: {
+              playerAId: null,
+              playerBId: null,
+              scoreA: 0,
+              scoreB: 0,
+              winnerId: null,
+              status: "COMPLETED",
+              boardNumber: null,
+            },
+          });
+        }
+        continue;
+      }
       updates.push({
         matchId: firstRound[i].id,
         updates: {
@@ -263,6 +284,40 @@ export function getThirdFourthPlaceSeedUpdates(
       });
       continue;
     }
+
+    if (groupAReady && groupBReady && playerAId === undefined && playerBId === undefined) {
+      updates.push({
+        matchId: firstRound[i].id,
+        updates: {
+          playerAId: null,
+          playerBId: null,
+          scoreA: 0,
+          scoreB: 0,
+          winnerId: null,
+          status: "COMPLETED",
+          boardNumber: null,
+        },
+      });
+      continue;
+    }
+
+    if (groupAReady && groupBReady && (playerAId === undefined) !== (playerBId === undefined)) {
+      const realWinnerId = (playerAId ?? playerBId)!;
+      updates.push({
+        matchId: firstRound[i].id,
+        updates: {
+          playerAId: playerAId ?? null,
+          playerBId: playerBId ?? null,
+          scoreA: playerAId !== undefined ? legsToWin : 0,
+          scoreB: playerBId !== undefined ? legsToWin : 0,
+          winnerId: realWinnerId,
+          status: "COMPLETED",
+          boardNumber: null,
+        },
+      });
+      continue;
+    }
+
     if (playerAId === undefined && playerBId === undefined) continue;
     updates.push({
       matchId: firstRound[i].id,
@@ -382,7 +437,9 @@ export function getGroupPlacementIds(
     const groupPlayerIds = memberships
       .filter(membership => membership.groupId === group.id)
       .map(membership => membership.playerId);
-    const groupPlayers = players.filter(player => groupPlayerIds.includes(player.id));
+    const groupPlayers = players.filter(
+      player => groupPlayerIds.includes(player.id) && !player.isBye,
+    );
     const groupMatches = matches.filter(match =>
       match.groupId === group.id && match.status === "COMPLETED",
     );

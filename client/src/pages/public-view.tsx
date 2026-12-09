@@ -131,8 +131,10 @@ function CompletedMatchRow({ match, playerA, playerB, shareToken, scorerName, pl
   const [loading, setLoading] = useState(false);
   const fetchPromiseRef = useRef<Promise<void> | null>(null);
   const isCompleted = match.status === 'COMPLETED';
-  const isBye = isCompleted && match.stage === 'KNOCKOUT' &&
-    Boolean(match.playerAId) !== Boolean(match.playerBId);
+  const isBye = isCompleted && (
+    Boolean(playerA?.isBye || playerB?.isBye) ||
+    (match.stage === 'KNOCKOUT' && Boolean(match.playerAId) !== Boolean(match.playerBId))
+  );
 
   const fetchNotes = async () => {
     if (notes) return;
@@ -736,7 +738,8 @@ export default function PublicView() {
     );
   }
 
-  const { tournament, players, matches, groups, playerWinningLegDarts = {}, tournamentsAttended = {} } = data as any;
+  const { tournament, players, matches, groups, playerWinningLegDarts = {}, playerRecordedWinningLegs = {}, tournamentsAttended = {} } = data as any;
+  const realPlayersCount = (players as any[]).filter((p: any) => !p.isBye).length;
 
   const ptsWin = (tournament.settings as any)?.pointsForWin ?? 2;
   const ptsLoss = (tournament.settings as any)?.pointsForLoss ?? 0;
@@ -744,6 +747,7 @@ export default function PublicView() {
   const augmentedPlayers = (players as any[]).map((p: any) => ({
     ...p,
     winningLegDarts: (playerWinningLegDarts as Record<number, number>)[p.id] ?? null,
+    recordedWinningLegs: (playerRecordedWinningLegs as Record<number, number>)[p.id] ?? null,
     tournamentsAttended: (tournamentsAttended as Record<string, number>)[p.name?.replace(/\s+/g, ' ').toLowerCase().trim()] ?? 0,
   }));
 
@@ -1081,7 +1085,11 @@ export default function PublicView() {
           <Badge variant="outline">
             {tournament.type.replace('_', ' ')}
           </Badge>
-          <span className="text-muted-foreground text-sm">{players.length} Players</span>
+          <span className="text-muted-foreground text-sm">
+            {tournament.status === "NOT_STARTED"
+              ? `${realPlayersCount} / ${(tournament.settings as any)?.targetCapacity ?? realPlayersCount} Players Registered`
+              : `${realPlayersCount} Players`}
+          </span>
           {(() => {
             const activeLiveCount = activeCompetition === 'all-live'
               ? liveMatches.length
@@ -1097,6 +1105,18 @@ export default function PublicView() {
           })()}
         </div>
 
+        {tournament.status === "NOT_STARTED" && matches.length === 0 ? (
+          <Card className="mt-8 border-2 border-dashed" data-testid="public-prestart-card">
+            <CardContent className="py-12 text-center space-y-2">
+              <Trophy className="w-10 h-10 text-primary/60 mx-auto mb-2" />
+              <h2 className="text-xl font-display font-bold">Tournament Has Not Started Yet</h2>
+              <p className="text-sm text-muted-foreground max-w-md mx-auto">
+                Groups, brackets, and live match scores will appear here automatically once the organiser starts the tournament.
+              </p>
+            </CardContent>
+          </Card>
+        ) : (
+        <>
         {showTpTab && (
           <div className="flex flex-wrap gap-2 pt-4 mb-4" data-testid="competition-toggle">
             <button
@@ -1814,6 +1834,8 @@ export default function PublicView() {
             </TabsContent>
           </Tabs>
         ) : null}
+        </>
+        )}
       </div>
     </div>
   );

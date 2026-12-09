@@ -1,3 +1,8 @@
+import {
+  MAX_TOURNAMENT_CAPACITY,
+  MIN_TOURNAMENT_CAPACITY,
+  getBalancedGroupSizes,
+} from "./bye-utils";
 import { getMainKnockoutQualifierCount } from "./main-knockout-eligibility";
 import type { Match, Tournament, TournamentSettings } from "./schema";
 import { isThirdFourthPlaceEligible } from "./third-fourth-place-bracket";
@@ -36,14 +41,28 @@ export function isSupportedTournamentType(value: unknown): value is SupportedTou
  */
 export function hasTournamentBegun(
   tournament: Pick<Tournament, "status">,
-  tournamentMatches: Array<Pick<Match, "status" | "playerAId" | "playerBId" | "scoreA" | "scoreB">>,
+  tournamentMatches: Array<Pick<Match, "status" | "playerAId" | "playerBId" | "scoreA" | "scoreB" | "winnerId">>,
+  byePlayerIds?: ReadonlySet<number>,
 ): boolean {
   if (tournament.status === "COMPLETED") return true;
+  if (tournament.status === "NOT_STARTED") return false;
   return tournamentMatches.some((match) => {
+    const involvesByePlayer = Boolean(
+      byePlayerIds &&
+      ((match.playerAId != null && byePlayerIds.has(match.playerAId)) ||
+        (match.playerBId != null && byePlayerIds.has(match.playerBId))),
+    );
+    if (involvesByePlayer) return false;
     const isSinglePlayerBye =
       match.status === "COMPLETED" &&
       Boolean(match.playerAId) !== Boolean(match.playerBId);
     if (isSinglePlayerBye) return false;
+    const isDoubleVacantBye =
+      match.status === "COMPLETED" &&
+      match.playerAId == null &&
+      match.playerBId == null &&
+      match.winnerId == null;
+    if (isDoubleVacantBye) return false;
     if (match.status === "IN_PROGRESS") return true;
     if ((match.scoreA ?? 0) > 0 || (match.scoreB ?? 0) > 0) return true;
     if (match.status === "COMPLETED" && match.playerAId != null && match.playerBId != null) {
@@ -71,6 +90,7 @@ function toIntInRange(value: unknown, min: number, max: number, fallback: number
 export function extractReusableTournamentConfig(
   tournament: Pick<Tournament, "id" | "name" | "type" | "settings">,
   availableLeagueId: number | null,
+  fallbackCapacity?: number,
 ): ReusableTournamentConfig {
   const type: SupportedTournamentType = isSupportedTournamentType(tournament.type)
     ? tournament.type
@@ -81,6 +101,12 @@ export function extractReusableTournamentConfig(
 
   const hasGroups = type === "ROUND_ROBIN" || type === "MULTI_STAGE";
   const hasKnockout = type === "KNOCKOUT" || type === "DOUBLE_ELIMINATION" || type === "MULTI_STAGE";
+
+  const derivedCapacity = raw.targetCapacity !== undefined
+    ? toIntInRange(raw.targetCapacity, MIN_TOURNAMENT_CAPACITY, MAX_TOURNAMENT_CAPACITY, 8)
+    : fallbackCapacity !== undefined && fallbackCapacity >= MIN_TOURNAMENT_CAPACITY
+      ? toIntInRange(fallbackCapacity, MIN_TOURNAMENT_CAPACITY, MAX_TOURNAMENT_CAPACITY, 8)
+      : undefined;
 
   const groupCount = hasGroups
     ? toIntInRange(raw.groupCount, 1, 8, type === "MULTI_STAGE" ? 4 : 1)
@@ -114,6 +140,12 @@ export function extractReusableTournamentConfig(
       : undefined;
 
   const settings: TournamentSettings = {};
+  if (derivedCapacity !== undefined) {
+    settings.targetCapacity = derivedCapacity;
+  }
+  if (raw.randomizeSeeds !== undefined) {
+    settings.randomizeSeeds = Boolean(raw.randomizeSeeds);
+  }
 
   if (hasGroups) {
     settings.groupCount = groupCount;
@@ -198,24 +230,51 @@ export function validateAndNormalizeTournamentConfig(
   if (!isSupportedTournamentType(type)) {
     return { ok: false, message: "Unsupported tournament format." };
   }
-  if (!Number.isInteger(playerCount) || playerCount < 2) {
-    return { ok: false, message: "A tournament requires at least two players." };
-  }
 
   const inputSettings = (rawSettings && typeof rawSettings === "object") ? rawSettings : {};
+  const hasExplicitCapacity = inputSettings.targetCapacity !== undefined && inputSettings.targetCapacity !== null;
+  const effectiveCapacity = hasExplicitCapacity
+    ? Number(inputSettings.targetCapacity)
+    : playerCount;
+
+  if (
+    !Number.isInteger(effectiveCapacity) ||
+    effectiveCapacity < MIN_TOURNAMENT_CAPACITY ||
+    effectiveCapacity > MAX_TOURNAMENT_CAPACITY
+  ) {
+    return {
+      ok: false,
+      message: `Number of players must be between ${MIN_TOURNAMENT_CAPACITY} and ${MAX_TOURNAMENT_CAPACITY}.`,
+    };
+  }
+  if (playerCount > effectiveCapacity) {
+    return {
+      ok: false,
+      message: `Configured capacity (${effectiveCapacity}) cannot be less than the number of registered players (${playerCount}).`,
+    };
+  }
+
+  if (type === "ROUND_ROBIN" || type === "MULTI_STAGE") {
+    const groupCount = Number(inputSettings.groupCount || 1);
+    if (!Number.isInteger(groupCount) || groupCount < 1 || groupCount > 8) {
+      return { ok: false, message: "Number of groups must be between 1 and 8." };
+    }
+    if (effectiveCapacity < groupCount) {
+      return {
+        ok: false,
+        message: `At least ${groupCount} player positions are required for ${groupCount} groups.`,
+      };
+    }
+  }
 
   if (type === "MULTI_STAGE" && inputSettings.enableThirdPlaceBracket) {
     const groupCount = Number(inputSettings.groupCount || 0);
     if (!Number.isInteger(groupCount) || groupCount < 2) {
       return { ok: false, message: "The 3rd-place consolation bracket requires at least two groups." };
     }
-    const playersPerGroup = Math.ceil(playerCount / groupCount);
-    const everyGroupHasThirdPlaceCandidate = Array.from(
-      { length: groupCount },
-      (_, groupIndex) => Math.max(0, Math.min(
-        playersPerGroup,
-        playerCount - groupIndex * playersPerGroup,
-      )),
+    const everyGroupHasThirdPlaceCandidate = getBalancedGroupSizes(
+      effectiveCapacity,
+      groupCount,
     ).every(count => count >= 3);
     if (!everyGroupHasThirdPlaceCandidate) {
       return { ok: false, message: "Each group needs at least three players for the 3rd-place consolation bracket." };
@@ -230,7 +289,7 @@ export function validateAndNormalizeTournamentConfig(
     const groupCount = Number(inputSettings.groupCount || 0);
     if (!isThirdFourthPlaceEligible(
       type,
-      playerCount,
+      effectiveCapacity,
       groupCount,
       Number(inputSettings.promotedPerGroup ?? 2),
     )) {
@@ -252,7 +311,7 @@ export function validateAndNormalizeTournamentConfig(
     const promotedPerGroup = Number(inputSettings.promotedPerGroup || 2);
     const knockoutPlayers = getMainKnockoutQualifierCount(
       type,
-      playerCount,
+      effectiveCapacity,
       groupCount,
       promotedPerGroup,
     );
@@ -269,7 +328,10 @@ export function validateAndNormalizeTournamentConfig(
     inputSettings.enableThirdPlaceBracket ||
     inputSettings.enableThirdAndFourthPlaceBracket
   );
-  const persistedSettings: TournamentSettings = { ...inputSettings };
+  const persistedSettings: TournamentSettings = {
+    ...inputSettings,
+    targetCapacity: effectiveCapacity,
+  };
   if (usesConsolationBracket) {
     persistedSettings.consolationPointsPolicy = "v2";
   } else {

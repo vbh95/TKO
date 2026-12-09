@@ -43,6 +43,11 @@ import { withBoardOperationLocks } from "./board-operation-lock";
 import { getTournamentLeaguePoints } from "./league-points";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
 import {
+  getEffectiveTournamentCapacity,
+  isByePlayer,
+  validateAttendanceForStart,
+} from "@shared/bye-utils";
+import {
   getGroupToKnockoutPairings,
   getThirdFourthPlaceRounds,
   isConsolationRound,
@@ -329,9 +334,12 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
 
   const calcGroupStandings = (groupId: number) => {
     const memberPlayerIds = memberships.filter(gm => gm.groupId === groupId).map(gm => gm.playerId);
-    const groupPlayers = playersList.filter(p => memberPlayerIds.includes(p.id));
+    const groupPlayers = playersList.filter(p => memberPlayerIds.includes(p.id) && !isByePlayer(p));
     const gMatches = groupMatches.filter(m => m.groupId === groupId);
-    const completedGMatches = gMatches.filter(m => m.status === 'COMPLETED' || m.id === currentMatchId);
+    const completedGMatches = gMatches.filter(m =>
+      (m.status === 'COMPLETED' || m.id === currentMatchId) &&
+      !(m.winnerId === null && m.id !== currentMatchId && (m.scoreA || 0) === 0 && (m.scoreB || 0) === 0),
+    );
 
     const stats = groupPlayers.map(player => {
       const playerMs = completedGMatches.filter(m => m.playerAId === player.id || m.playerBId === player.id);
@@ -1054,12 +1062,14 @@ async function comparePassword(supplied: string, stored: string) {
 
 async function computePlayerExtras(
   leagueId: number | null,
-  matchesList: Array<{ id: number; stage: string; status: string; playerAId: number | null; playerBId: number | null; winnerId: number | null }>,
+  matchesList: Array<{ id: number; stage: string; status: string; playerAId: number | null; playerBId: number | null; winnerId: number | null; scoreA?: number | null; scoreB?: number | null }>,
 ): Promise<{
   playerWinningLegDarts: Record<number, number>;
+  playerRecordedWinningLegs: Record<number, number>;
   tournamentsAttended: Record<string, number>;
 }> {
   const playerWinningLegDarts: Record<number, number> = {};
+  const playerRecordedWinningLegs: Record<number, number> = {};
   const completedGroupMatches = matchesList.filter(m => m.stage === 'GROUP' && m.status === 'COMPLETED');
 
   if (completedGroupMatches.length > 0) {
@@ -1081,13 +1091,16 @@ async function computePlayerExtras(
           const winnerVisits = leg.visits.filter(v => v.player === leg.winner);
           const darts = Math.max(1, (winnerVisits.length - 1) * 3 + (leg.checkoutDartsUsed ?? 3));
           playerWinningLegDarts[winnerPlayerId] = (playerWinningLegDarts[winnerPlayerId] || 0) + darts;
+          playerRecordedWinningLegs[winnerPlayerId] = (playerRecordedWinningLegs[winnerPlayerId] || 0) + 1;
         }
       } else if (match.winnerId != null) {
         const isA = match.winnerId === match.playerAId;
         const winnerPlayerId = isA ? match.playerAId : match.playerBId;
         const totalVisits = isA ? note.totalVisitsA : note.totalVisitsB;
-        if (winnerPlayerId && totalVisits != null) {
+        const wonLegs = isA ? (match.scoreA || 0) : (match.scoreB || 0);
+        if (winnerPlayerId && totalVisits != null && wonLegs > 0) {
           playerWinningLegDarts[winnerPlayerId] = (playerWinningLegDarts[winnerPlayerId] || 0) + totalVisits * 3;
+          playerRecordedWinningLegs[winnerPlayerId] = (playerRecordedWinningLegs[winnerPlayerId] || 0) + wonLegs;
         }
       }
     }
@@ -1098,9 +1111,11 @@ async function computePlayerExtras(
     try {
       const leagueTournaments = await storage.getTournamentsByLeagueId(leagueId);
       for (const t of leagueTournaments) {
+        if (t.status === "NOT_STARTED") continue;
         const tPlayers = await storage.getPlayersByTournamentId(t.id);
         const seenInThisTournament = new Set<string>();
         for (const tp of tPlayers) {
+          if (isByePlayer(tp)) continue;
           const key = tp.name.replace(/\s+/g, ' ').toLowerCase().trim();
           if (!seenInThisTournament.has(key)) {
             seenInThisTournament.add(key);
@@ -1113,7 +1128,7 @@ async function computePlayerExtras(
     }
   }
 
-  return { playerWinningLegDarts, tournamentsAttended };
+  return { playerWinningLegDarts, playerRecordedWinningLegs, tournamentsAttended };
 }
 
 export async function registerRoutes(
@@ -1730,6 +1745,49 @@ export async function registerRoutes(
   }
 
   // === TOURNAMENT ROUTES ===
+  const startingTournaments = new Set<number>();
+
+  app.post("/api/tournaments/:id/players", isAuthenticated, async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const tournament = await storage.getTournament(id);
+      if (!tournament) return res.status(404).json({ message: "Not found" });
+      if (!(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+      if (tournament.status !== "NOT_STARTED" && !tournament.isLegacy) {
+        return res.status(400).json({ message: "Players can only be added before the tournament starts." });
+      }
+      const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+      if (!rawName) return res.status(400).json({ message: "Player name is required." });
+
+      const existingPlayers = await storage.getPlayersByTournamentId(id);
+      const realPlayers = existingPlayers.filter(p => !isByePlayer(p));
+      const capacity = getEffectiveTournamentCapacity(tournament, realPlayers.length);
+      if (!tournament.isLegacy && realPlayers.length >= capacity) {
+        return res.status(400).json({
+          message: `Tournament is at full capacity (${capacity} players). Increase capacity in Settings to add more players.`,
+        });
+      }
+
+      const maxSeed = realPlayers.reduce((max, p) => Math.max(max, p.seed ?? 0), 0);
+      const seed = typeof req.body?.seed === "number" && Number.isInteger(req.body.seed)
+        ? req.body.seed
+        : maxSeed + 1;
+
+      const created = await storage.createPlayer({
+        tournamentId: id,
+        name: rawName,
+        seed,
+        isBye: false,
+      });
+      emitTournamentUpdate(id, tournament.shareToken || null, tournament);
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(500).json({ message: "Internal Server Error" });
+    }
+  });
+
   app.post(api.tournaments.bulkPlayers.path, isAuthenticated, async (req, res) => {
     try {
       const id = parseInt(req.params.id);
@@ -1737,46 +1795,74 @@ export async function registerRoutes(
       if (!tournament) return res.status(404).json({ message: "Not found" });
       if (!(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) return res.status(401).json({ message: "Unauthorized" });
 
-      const { players: playerList, replace } = api.tournaments.bulkPlayers.input.parse(req.body);
+      const { players: rawPlayerList, replace } = api.tournaments.bulkPlayers.input.parse(req.body);
+      const playerList = rawPlayerList
+        .map(p => ({ name: p.name.trim(), seed: p.seed }))
+        .filter(p => p.name.length > 0);
+
+      const existingPlayers = await storage.getPlayersByTournamentId(id);
+      const existingRealPlayers = existingPlayers.filter(p => !isByePlayer(p));
+      const capacity = getEffectiveTournamentCapacity(tournament, existingRealPlayers.length);
 
       if (replace) {
-        const existingPlayers = await storage.getPlayersByTournamentId(id);
-        if (playerList.length > existingPlayers.length) {
-          return res.status(400).json({ message: `Cannot exceed ${existingPlayers.length} players (tournament size).` });
+        const maxAllowed = tournament.status === "NOT_STARTED" ? capacity : existingRealPlayers.length;
+        if (playerList.length > maxAllowed) {
+          return res.status(400).json({
+            message: `Cannot exceed ${maxAllowed} players (tournament capacity).`,
+          });
         }
         const resultPlayers = [];
 
         for (let i = 0; i < playerList.length; i++) {
-          if (i < existingPlayers.length) {
-            const updated = await storage.updatePlayer(existingPlayers[i].id, { name: playerList[i].name });
+          if (i < existingRealPlayers.length) {
+            const updated = await storage.updatePlayer(existingRealPlayers[i].id, {
+              name: playerList[i].name,
+              ...(playerList[i].seed !== undefined ? { seed: playerList[i].seed } : {}),
+            });
             resultPlayers.push(updated);
           } else {
             const newPlayer = await storage.createPlayer({
               name: playerList[i].name,
               tournamentId: id,
-              seed: playerList[i].seed,
+              seed: playerList[i].seed ?? i + 1,
+              isBye: false,
             });
             resultPlayers.push(newPlayer);
           }
         }
 
-        for (let i = playerList.length; i < existingPlayers.length; i++) {
-          await storage.deletePlayer(existingPlayers[i].id);
+        for (let i = playerList.length; i < existingRealPlayers.length; i++) {
+          await storage.deletePlayer(existingRealPlayers[i].id);
         }
 
+        emitTournamentUpdate(id, tournament.shareToken || null, tournament);
         return res.json(resultPlayers);
       }
 
+      if (tournament.status !== "NOT_STARTED" && !tournament.isLegacy) {
+        return res.status(400).json({ message: "Players can only be added before the tournament starts." });
+      }
+      if (!tournament.isLegacy && existingRealPlayers.length + playerList.length > capacity) {
+        const remaining = Math.max(0, capacity - existingRealPlayers.length);
+        return res.status(400).json({
+          message: `Cannot exceed tournament capacity (${capacity}). Only ${remaining} open position${remaining === 1 ? "" : "s"} remaining.`,
+        });
+      }
+
+      const maxSeed = existingRealPlayers.reduce((max, p) => Math.max(max, p.seed ?? 0), 0);
       const createdPlayers = [];
-      for (const p of playerList) {
+      for (let i = 0; i < playerList.length; i++) {
+        const p = playerList[i];
         const newPlayer = await storage.createPlayer({
           name: p.name,
           tournamentId: id,
-          seed: p.seed,
+          seed: p.seed ?? (maxSeed + i + 1),
+          isBye: false,
         });
         createdPlayers.push(newPlayer);
       }
 
+      emitTournamentUpdate(id, tournament.shareToken || null, tournament);
       res.json(createdPlayers);
     } catch (err) {
       res.status(500).json({ message: "Internal Server Error" });
@@ -1793,9 +1879,24 @@ export async function registerRoutes(
       const tournamentPlayers = await storage.getPlayersByTournamentId(id);
       const playerExists = tournamentPlayers.find(p => p.id === playerId);
       if (!playerExists) return res.status(404).json({ message: "Player not found in this tournament" });
-      const { name } = req.body;
-      if (!name || typeof name !== "string" || !name.trim()) return res.status(400).json({ message: "Name is required" });
-      const updated = await storage.updatePlayer(playerId, { name: name.trim() });
+      if (isByePlayer(playerExists)) return res.status(400).json({ message: "BYE placeholders cannot be edited." });
+      const { name, seed } = req.body;
+      const patch: { name?: string; seed?: number | null } = {};
+      if (name !== undefined) {
+        if (typeof name !== "string" || !name.trim()) return res.status(400).json({ message: "Name is required" });
+        patch.name = name.trim();
+      }
+      if (seed !== undefined) {
+        if (seed !== null && (!Number.isInteger(seed) || seed < 1)) {
+          return res.status(400).json({ message: "Seed must be a positive integer." });
+        }
+        patch.seed = seed;
+      }
+      if (Object.keys(patch).length === 0) {
+        return res.status(400).json({ message: "Name or seed is required" });
+      }
+      const updated = await storage.updatePlayer(playerId, patch);
+      emitTournamentUpdate(id, tournament.shareToken || null, tournament);
       res.json(updated);
     } catch (err) {
       res.status(500).json({ message: "Internal Server Error" });
@@ -1809,10 +1910,15 @@ export async function registerRoutes(
       const tournament = await storage.getTournament(id);
       if (!tournament) return res.status(404).json({ message: "Not found" });
       if (!(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) return res.status(401).json({ message: "Unauthorized" });
-      if (!tournament.isLegacy) return res.status(400).json({ message: "Player deletion is only available for legacy tournaments" });
+      if (tournament.status !== "NOT_STARTED" && !tournament.isLegacy) {
+        return res.status(400).json({ message: "Players can only be removed before the tournament starts." });
+      }
       const tournamentPlayers = await storage.getPlayersByTournamentId(id);
-      if (!tournamentPlayers.find(p => p.id === playerId)) return res.status(404).json({ message: "Player not found in this tournament" });
+      const target = tournamentPlayers.find(p => p.id === playerId);
+      if (!target) return res.status(404).json({ message: "Player not found in this tournament" });
+      if (isByePlayer(target)) return res.status(400).json({ message: "BYE placeholders cannot be deleted manually." });
       await storage.deletePlayer(playerId);
+      emitTournamentUpdate(id, tournament.shareToken || null, tournament);
       res.json({ message: "Player deleted" });
     } catch (err) {
       res.status(500).json({ message: "Internal Server Error" });
@@ -2024,17 +2130,38 @@ export async function registerRoutes(
       console.error('[TP repair] Failed to repair TP bracket on tournament load:', err);
     }
 
-    const { playerWinningLegDarts, tournamentsAttended } = await computePlayerExtras(
+    const byePlayerIds = new Set(players.filter(p => isByePlayer(p)).map(p => p.id));
+    const { playerWinningLegDarts, playerRecordedWinningLegs, tournamentsAttended } = await computePlayerExtras(
       (tournament as any).leagueId ?? null,
       matches,
     );
     const matchesWithBoards = matches.map(match => ({
       ...match,
-      effectiveBoardNumber: getEffectiveMatchBoardNumber(match, matches, groups, tournament.settings as TournamentSettings | undefined),
+      effectiveBoardNumber: getEffectiveMatchBoardNumber(
+        match,
+        matches,
+        groups,
+        tournament.settings as TournamentSettings | undefined,
+        byePlayerIds,
+      ),
     }));
 
-    const hasBegun = hasTournamentBegun(tournament, matches);
-    res.json({ tournament, players, groups, matches: matchesWithBoards, groupMemberships, ownerName: ownerUser?.name || '', isOwner, isCollaborator, isSuperUserViewing, playerWinningLegDarts, tournamentsAttended, hasBegun });
+    const hasBegun = hasTournamentBegun(tournament, matches, byePlayerIds);
+    res.json({
+      tournament,
+      players,
+      groups,
+      matches: matchesWithBoards,
+      groupMemberships,
+      ownerName: ownerUser?.name || '',
+      isOwner,
+      isCollaborator,
+      isSuperUserViewing,
+      playerWinningLegDarts,
+      playerRecordedWinningLegs,
+      tournamentsAttended,
+      hasBegun,
+    });
   });
 
   app.get('/api/tournaments/:id/template', isAuthenticated, async (req, res) => {
@@ -2059,7 +2186,10 @@ export async function registerRoutes(
         }
       }
 
-      res.json(extractReusableTournamentConfig(tournament, availableLeagueId));
+      const existingPlayers = await storage.getPlayersByTournamentId(id);
+      const fallbackCapacity = existingPlayers.length >= 2 ? existingPlayers.length : undefined;
+
+      res.json(extractReusableTournamentConfig(tournament, availableLeagueId, fallbackCapacity));
     } catch (err) {
       console.error("Failed to fetch tournament template:", err);
       res.status(500).json({ message: "Failed to load tournament settings" });
@@ -2078,9 +2208,14 @@ export async function registerRoutes(
         }
       }
 
+      const rawSettings = {
+        ...((input.settings && typeof input.settings === "object") ? input.settings : {}),
+        randomizeSeeds: input.randomize,
+      } as TournamentSettings;
+
       const validatedConfig = validateAndNormalizeTournamentConfig(
         input.type,
-        input.settings as TournamentSettings | undefined,
+        rawSettings,
         input.playerNames.length,
       );
       if (!validatedConfig.ok) {
@@ -2098,41 +2233,167 @@ export async function registerRoutes(
         isLegacy: input.isLegacy || false,
         eventDate: input.eventDate || null,
       });
-      
-      // Create players
+
+      // Live tournaments created without initial players remain in NOT_STARTED
+      // pre-start state until the organiser registers players and clicks Start.
+      if (!input.isLegacy && input.playerNames.length === 0) {
+        return res.status(201).json(tournament);
+      }
+
       const playerInputs = input.playerNames.map((name, index) => ({
         name,
         tournamentId: tournament.id,
-        seed: input.randomize ? undefined : index + 1 // Simple seed logic
+        seed: input.randomize ? undefined : index + 1,
+        isBye: false,
       }));
 
-      // If randomize, shuffle playerInputs before creating? 
-      // User said: "add players by name (manual list) + option to randomize order"
-      // We can just shuffle the names if randomize is true.
       if (input.randomize) {
         for (let i = playerInputs.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [playerInputs[i], playerInputs[j]] = [playerInputs[j], playerInputs[i]];
+          const j = Math.floor(Math.random() * (i + 1));
+          [playerInputs[i], playerInputs[j]] = [playerInputs[j], playerInputs[i]];
         }
       }
-      
+
       const createdPlayers = [];
       for (const p of playerInputs) {
         const created = await storage.createPlayer(p);
         createdPlayers.push(created);
       }
-      
-      await generateMatches(tournament.id, createdPlayers, input.type, input.settings as TournamentSettings);
-      
-      await storage.updateTournament(tournament.id, { status: "IN_PROGRESS" });
-      
-      res.status(201).json(tournament);
+
+      const targetCapacity = persistedSettings.targetCapacity ?? createdPlayers.length;
+      const requiredByes = !input.isLegacy ? Math.max(0, targetCapacity - createdPlayers.length) : 0;
+      for (let b = 0; b < requiredByes; b++) {
+        const byePlayer = await storage.createPlayer({
+          name: "BYE",
+          tournamentId: tournament.id,
+          seed: null,
+          isBye: true,
+        });
+        createdPlayers.push(byePlayer);
+      }
+
+      await generateMatches(tournament.id, createdPlayers, input.type, persistedSettings);
+      const startedTournament = await storage.updateTournament(tournament.id, { status: "IN_PROGRESS" });
+
+      res.status(201).json(startedTournament || tournament);
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json({ message: err.errors[0].message });
       } else {
         res.status(500).json({ message: "Internal Server Error" });
       }
+    }
+  });
+
+  app.post('/api/tournaments/:id/start', isAuthenticated, async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    if (isNaN(id)) return res.status(400).json({ message: "Invalid tournament id" });
+    if (startingTournaments.has(id)) {
+      return res.status(409).json({ message: "Tournament start is already in progress." });
+    }
+
+    startingTournaments.add(id);
+    try {
+      const tournament = await storage.getTournament(id);
+      if (!tournament) return res.status(404).json({ message: "Tournament not found" });
+      if (!(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+
+      const [existingPlayers, existingMatches] = await Promise.all([
+        storage.getPlayersByTournamentId(id),
+        storage.getMatchesByTournamentId(id),
+      ]);
+      const realPlayers = existingPlayers.filter(p => !isByePlayer(p));
+      const existingByes = existingPlayers.filter(p => isByePlayer(p));
+
+      // Idempotent guard: if already started with matches, do not duplicate results.
+      if (tournament.status !== "NOT_STARTED" && existingMatches.length > 0) {
+        return res.json({
+          tournament,
+          alreadyStarted: true,
+          realPlayerCount: realPlayers.length,
+          byeCount: existingByes.length,
+        });
+      }
+
+      const settings = (tournament.settings || {}) as TournamentSettings;
+      const capacity = getEffectiveTournamentCapacity(tournament, realPlayers.length);
+      const attendanceCheck = validateAttendanceForStart(
+        tournament.type,
+        settings,
+        realPlayers.length,
+        capacity,
+      );
+      if (!attendanceCheck.ok) {
+        return res.status(400).json({ message: attendanceCheck.message });
+      }
+
+      // Clean up any stale pre-start groups/matches/BYEs before generating atomically.
+      clearLiveScoringForTournament(id);
+      if (existingMatches.length > 0) {
+        await storage.resetTournamentData(id);
+      }
+      for (const staleBye of existingByes) {
+        await storage.deletePlayer(staleBye.id);
+      }
+
+      const shouldRandomize = req.body?.randomize !== undefined
+        ? Boolean(req.body.randomize)
+        : Boolean(settings.randomizeSeeds);
+
+      const orderedRealPlayers = [...realPlayers].sort((a, b) => {
+        const seedA = a.seed ?? Number.MAX_SAFE_INTEGER;
+        const seedB = b.seed ?? Number.MAX_SAFE_INTEGER;
+        if (seedA !== seedB) return seedA - seedB;
+        return a.id - b.id;
+      });
+
+      if (shouldRandomize) {
+        for (let i = orderedRealPlayers.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [orderedRealPlayers[i], orderedRealPlayers[j]] = [orderedRealPlayers[j], orderedRealPlayers[i]];
+        }
+        for (let i = 0; i < orderedRealPlayers.length; i++) {
+          await storage.updatePlayer(orderedRealPlayers[i].id, { seed: i + 1 });
+          orderedRealPlayers[i] = { ...orderedRealPlayers[i], seed: i + 1 };
+        }
+      }
+
+      const createdByes = [];
+      for (let b = 0; b < attendanceCheck.byeCount; b++) {
+        const byePlayer = await storage.createPlayer({
+          name: "BYE",
+          tournamentId: id,
+          seed: null,
+          isBye: true,
+        });
+        createdByes.push(byePlayer);
+      }
+
+      const allParticipants = [...orderedRealPlayers, ...createdByes];
+      await generateMatches(id, allParticipants, tournament.type, {
+        ...settings,
+        targetCapacity: capacity,
+      });
+
+      const updatedTournament = await storage.updateTournament(id, {
+        status: "IN_PROGRESS",
+        settings: { ...settings, targetCapacity: capacity },
+      });
+
+      emitTournamentUpdate(id, updatedTournament?.shareToken || null, updatedTournament);
+      res.json({
+        tournament: updatedTournament,
+        alreadyStarted: false,
+        realPlayerCount: orderedRealPlayers.length,
+        byeCount: createdByes.length,
+      });
+    } catch (err) {
+      console.error("Failed to start tournament:", err);
+      res.status(500).json({ message: "Failed to start tournament" });
+    } finally {
+      startingTournaments.delete(id);
     }
   });
 
@@ -2162,8 +2423,11 @@ export async function registerRoutes(
         storage.getPlayersByTournamentId(id),
         storage.getMatchesByTournamentId(id),
       ]);
+      const realPlayers = existingPlayers.filter(p => !isByePlayer(p));
+      const existingByes = existingPlayers.filter(p => isByePlayer(p));
+      const byePlayerIds = new Set(existingByes.map(p => p.id));
 
-      if (hasTournamentBegun(tournament, existingMatches)) {
+      if (hasTournamentBegun(tournament, existingMatches, byePlayerIds)) {
         return res.status(400).json({
           message: "Tournament configuration cannot be changed after matches have begun.",
         });
@@ -2177,7 +2441,7 @@ export async function registerRoutes(
       const validated = validateAndNormalizeTournamentConfig(
         nextType,
         rawSettings,
-        existingPlayers.length,
+        realPlayers.length,
       );
       if (!validated.ok) {
         return res.status(400).json({ message: validated.message });
@@ -2207,10 +2471,41 @@ export async function registerRoutes(
 
       await storage.updateTournament(id, updatePayload);
       clearLiveScoringForTournament(id);
-      await storage.resetTournamentData(id);
 
-      const orderedPlayers = [...existingPlayers].sort((a, b) => a.id - b.id);
-      await generateMatches(id, orderedPlayers, nextType, validated.settings);
+      // If still in pre-start NOT_STARTED state, retain all registered real players
+      // without generating matches or BYEs yet.
+      if (tournament.status === "NOT_STARTED") {
+        const finalTournament = await storage.getTournament(id);
+        emitTournamentUpdate(id, finalTournament?.shareToken || null, finalTournament);
+        return res.json({ tournament: finalTournament, hasBegun: false });
+      }
+
+      await storage.resetTournamentData(id);
+      for (const oldBye of existingByes) {
+        await storage.deletePlayer(oldBye.id);
+      }
+
+      const orderedRealPlayers = [...realPlayers].sort((a, b) => {
+        const seedA = a.seed ?? Number.MAX_SAFE_INTEGER;
+        const seedB = b.seed ?? Number.MAX_SAFE_INTEGER;
+        if (seedA !== seedB) return seedA - seedB;
+        return a.id - b.id;
+      });
+      const targetCapacity = validated.settings.targetCapacity ?? orderedRealPlayers.length;
+      const requiredByes = !tournament.isLegacy
+        ? Math.max(0, targetCapacity - orderedRealPlayers.length)
+        : 0;
+      const newByes = [];
+      for (let b = 0; b < requiredByes; b++) {
+        newByes.push(await storage.createPlayer({
+          name: "BYE",
+          tournamentId: id,
+          seed: null,
+          isBye: true,
+        }));
+      }
+
+      await generateMatches(id, [...orderedRealPlayers, ...newByes], nextType, validated.settings);
 
       const finalTournament = await storage.getTournament(id);
       emitTournamentUpdate(id, finalTournament?.shareToken || null, finalTournament);
@@ -2799,7 +3094,7 @@ export async function registerRoutes(
       storage.getMatchesByTournamentId(tournament.id),
     ]);
 
-    const { playerWinningLegDarts, tournamentsAttended } = await computePlayerExtras(
+    const { playerWinningLegDarts, playerRecordedWinningLegs, tournamentsAttended } = await computePlayerExtras(
       (tournament as any).leagueId ?? null,
       matchesList,
     );
@@ -2812,6 +3107,7 @@ export async function registerRoutes(
       groups: groupsList,
       matches: matchesList,
       playerWinningLegDarts,
+      playerRecordedWinningLegs,
       tournamentsAttended,
     });
   });
@@ -3682,29 +3978,34 @@ export async function registerRoutes(
     const playerAgg: Record<string, { name: string; points: number; legsWon: number; legsLost: number; tournaments: number; wins: number }> = {};
 
     for (const t of leagueTournaments) {
+      if (t.status === "NOT_STARTED") continue;
       const allMatches = await storage.getMatchesByTournamentId(t.id);
       const playersList = await storage.getPlayersByTournamentId(t.id);
+      const byePlayerIds = new Set(playersList.filter(p => isByePlayer(p)).map(p => p.id));
       const completedMatches = allMatches.filter(m => m.status === 'COMPLETED');
       const finalMatch = completedMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
 
       for (const player of playersList) {
+        if (isByePlayer(player)) continue;
+        const playerMatches = completedMatches.filter(m => m.playerAId === player.id || m.playerBId === player.id);
+        const realPlayerMatches = playerMatches.filter(match =>
+          match.playerAId !== null &&
+          match.playerBId !== null &&
+          !byePlayerIds.has(match.playerAId) &&
+          !byePlayerIds.has(match.playerBId),
+        );
+
+        if (realPlayerMatches.length === 0) continue;
+
         const key = player.name.replace(/\s+/g, ' ').toLowerCase().trim();
         if (!playerAgg[key]) {
           playerAgg[key] = { name: player.name, points: 0, legsWon: 0, legsLost: 0, tournaments: 0, wins: 0 };
         }
 
-        const playerMatches = completedMatches.filter(m => m.playerAId === player.id || m.playerBId === player.id);
-
-        if (playerMatches.length === 0) continue;
-
         // Bronze determines placement, not league table tie-break totals.
-        // Skip bye matches so they never add fabricated legs.
-        playerMatches
-          .filter(match =>
-            match.roundKey !== BRONZE_MEDAL_ROUND_KEY &&
-            match.playerAId !== null &&
-            match.playerBId !== null,
-          )
+        // Skip bye matches so automatically awarded BYE legs never feed into annual league totals.
+        realPlayerMatches
+          .filter(match => match.roundKey !== BRONZE_MEDAL_ROUND_KEY)
           .forEach(m => {
             const isA = m.playerAId === player.id;
             playerAgg[key].legsWon += isA ? (m.scoreA || 0) : (m.scoreB || 0);
@@ -3959,11 +4260,13 @@ export async function registerRoutes(
     }>> = {};
 
     for (const t of leagueTournaments) {
+      if (t.status === "NOT_STARTED") continue;
       const tT = Date.now();
       const [allMatches, playersList] = await Promise.all([
         storage.getMatchesByTournamentId(t.id),
         storage.getPlayersByTournamentId(t.id),
       ]);
+      const byePlayerIds = new Set(playersList.filter(p => isByePlayer(p)).map(p => p.id));
       const completedMatches = allMatches.filter(m => m.status === 'COMPLETED');
       const finalMatch = completedMatches.find(m => m.roundKey === 'F' || m.stage === 'GRAND_FINAL');
 
@@ -3976,15 +4279,22 @@ export async function registerRoutes(
       console.log(`[perf] league ${league.id} tournament ${t.id} fetch=${Date.now() - tT}ms notes(${completedMatches.length})=${Date.now() - tNotes}ms`);
 
       for (const player of playersList) {
+        if (isByePlayer(player)) continue;
+        const pMatches = completedMatches.filter(m =>
+          (m.playerAId === player.id || m.playerBId === player.id) &&
+          m.playerAId !== null &&
+          m.playerBId !== null &&
+          !byePlayerIds.has(m.playerAId) &&
+          !byePlayerIds.has(m.playerBId),
+        );
+
+        if (pMatches.length === 0) continue;
+
         const key = player.name.replace(/\s+/g, ' ').toLowerCase().trim();
         if (!playerAgg[key]) {
           playerAgg[key] = { name: player.name, points: 0, legsWon: 0, legsLost: 0, tournaments: 0, wins: 0 };
         }
         if (!playerMatches[key]) playerMatches[key] = [];
-
-        const pMatches = completedMatches.filter(m => m.playerAId === player.id || m.playerBId === player.id);
-
-        if (pMatches.length === 0) continue;
 
         pMatches.forEach(m => {
           if (m.playerAId === null || m.playerBId === null) return;
