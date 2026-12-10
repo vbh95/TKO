@@ -6,10 +6,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, Check } from "lucide-react";
-import tkoLogoDark from "@assets/Untitled-1-02_1771177331378.png";
-import tkoLogoWhite from "@assets/TKO_White-02_1771177730966.png";
+import tkoLogoWhite from "@/assets/tko-logo-white-icon.png";
 import { useTheme } from "@/hooks/use-theme";
 import { Sun, Moon } from "lucide-react";
+
+const tkoLogoDark = "/favicon.png";
 
 export default function CompleteProfile() {
   const { data: user } = useUser();

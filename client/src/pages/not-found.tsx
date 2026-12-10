@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Home, ArrowLeft } from "lucide-react";
 import { Link } from "wouter";
-import tkoLogoWhite from "@assets/TKO_White-02_1771177730966.png";
+import tkoLogoWhite from "@/assets/tko-logo-white-icon.png";
 
 export default function NotFound() {
   return (

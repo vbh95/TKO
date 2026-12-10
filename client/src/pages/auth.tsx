@@ -9,11 +9,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Loader2, ArrowLeft, Sun, Moon, Eye, EyeOff, Copy, Check, KeyRound } from "lucide-react";
-import tkoLogoDark from "@assets/Untitled-1-02_1771177331378.png";
-import tkoLogoWhite from "@assets/TKO_White-02_1771177730966.png";
+import tkoLogoWhite from "@/assets/tko-logo-white-icon.png";
 import { useTheme } from "@/hooks/use-theme";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+
+const tkoLogoDark = "/favicon.png";
 
 export default function AuthPage() {
   const [email, setEmail] = useState("");

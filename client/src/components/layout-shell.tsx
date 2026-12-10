@@ -18,9 +18,10 @@ import {
   X,
   CheckCheck,
 } from "lucide-react";
-import tkoLogoDark from "@assets/Untitled-1-02_1771177331378.png";
-import tkoLogoWhite from "@assets/TKO_White-02_1771177730966.png";
+import tkoLogoWhite from "@/assets/tko-logo-white-icon.png";
 import { cn } from "@/lib/utils";
+
+const tkoLogoDark = "/favicon.png";
 import { Button } from "@/components/ui/button";
 import {
   Sheet,

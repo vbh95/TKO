@@ -23,7 +23,7 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { Html5Qrcode } from "html5-qrcode";
-import tkoLogoWhite from "@assets/TKO_White-04_1771796486840.png";
+import tkoLogoWhite from "@/assets/tko-logo-white-full.png";
 import { useTheme } from "@/hooks/use-theme";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";

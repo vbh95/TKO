@@ -15,7 +15,7 @@ const bundle = await build({
     name: "scorer-render-fixtures",
     setup(builder) {
       builder.onResolve({
-        filter: /^(wouter|@tanstack\/react-query|html5-qrcode|@\/hooks\/(use-theme|use-socket|use-toast)|@assets\/)/,
+        filter: /^(wouter|@tanstack\/react-query|html5-qrcode|@\/hooks\/(use-theme|use-socket|use-toast)|@\/assets\/|@assets\/)/,
       }, args => ({ path: args.path, namespace: "fixture" }));
       builder.onLoad({ filter: /.*/, namespace: "fixture" }, args => {
         const contents = args.path === "wouter"

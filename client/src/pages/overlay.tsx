@@ -1,7 +1,7 @@
 import { useParams } from "wouter";
 import { useEffect, useRef, useState } from "react";
 import { getCheckoutSuggestion } from "@/lib/checkout";
-import tkoLogoWhite from "@assets/TKO_White-04_1771796486840.png";
+import tkoLogoWhite from "@/assets/tko-logo-white-full.png";
 
 interface LiveOverlayData {
   matchId: number;
