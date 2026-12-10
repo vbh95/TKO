@@ -32,6 +32,8 @@ import { cn } from "@/lib/utils";
 import { useSocket } from "@/hooks/use-socket";
 import { useToast } from "@/hooks/use-toast";
 import { subscribeToScorerUpdates } from "@/lib/scorer-updates";
+import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
+import { selectBoardPendingQueue } from "@shared/board-queue";
 
 interface BoardData {
   tournament: {
@@ -47,6 +49,12 @@ interface BoardData {
   };
   boardNumber: number;
   totalBoards: number;
+  groupStageProgress?: {
+    total: number;
+    completed: number;
+    remaining: number;
+    isComplete: boolean;
+  };
   players: Array<{
     id: number;
     name: string;
@@ -602,12 +610,30 @@ export default function ScorerPage() {
       const res = await fetch('/api/scorer/board-data', { credentials: 'include' });
       if (!res.ok) {
         if (res.status === 401) throw new Error("Not paired. Please scan the QR code to pair this device.");
-        throw new Error("Failed to fetch board data");
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || "Failed to fetch board data");
       }
       return res.json();
     },
     refetchInterval: 10000,
   });
+
+  useEffect(() => {
+    const handleWakeOrReconnect = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (data?.accessToken) {
+        joinScorer(data.accessToken);
+        joinBoard(tournamentId, boardNumber);
+      }
+      refetch();
+    };
+    document.addEventListener('visibilitychange', handleWakeOrReconnect);
+    window.addEventListener('online', handleWakeOrReconnect);
+    return () => {
+      document.removeEventListener('visibilitychange', handleWakeOrReconnect);
+      window.removeEventListener('online', handleWakeOrReconnect);
+    };
+  }, [data?.accessToken, tournamentId, boardNumber, joinScorer, joinBoard, refetch]);
 
   useEffect(() => {
     if (data?.accessToken) {
@@ -1260,7 +1286,10 @@ export default function ScorerPage() {
   const bestOf = (tournament.settings as any)?.groupBestOf || 3;
   const legsToWin = Math.ceil(bestOf / 2);
 
-  const isTPMatch = (match: BoardData['matches'][0]) => !!match.roundKey?.startsWith('TP_');
+  const isTPMatch = (match: BoardData['matches'][0]) => isConsolationRound(match.roundKey);
+
+  const getConsolationBadgeLabel = (match: BoardData['matches'][0]) =>
+    isThirdFourthPlaceRound(match.roundKey) ? '3rd & 4th Place' : '3rd Place';
 
   const getMatchTypeLabel = (match: BoardData['matches'][0]) => {
     if (match.groupId) return 'Group';
@@ -1268,6 +1297,10 @@ export default function ScorerPage() {
     if (rk === 'TP_F') return '3rd Place Final';
     if (rk === 'TP_SF') return '3rd Place SF';
     if (rk === 'TP_QF') return '3rd Place QF';
+    if (rk === 'T34_F') return '3rd & 4th Place Final';
+    if (rk === 'T34_SF') return '3rd & 4th Place SF';
+    if (rk === 'T34_QF') return '3rd & 4th Place QF';
+    if (rk === 'T34_R16') return '3rd & 4th Place R16';
     if (rk === 'BRONZE') return 'Bronze Medal Match';
     if (rk === 'F') return 'Final';
     if (rk === 'SF') return 'Semi-Final';
@@ -1291,31 +1324,26 @@ export default function ScorerPage() {
 
   const completedMatches = matches.filter(m => m.status === 'COMPLETED');
   const allPendingMatches = matches.filter(m => m.status === 'PENDING' && m.playerAId && m.playerBId);
-
-  const adminAssigned = allPendingMatches
-    .filter(m => typeof m.boardNumber === 'number' && m.boardNumber === boardNumber)
-    .sort((a, b) => a.order - b.order);
-
   const naturalGroupId = group?.id ?? null;
-  const naturalGroupQueue = naturalGroupId
-    ? allPendingMatches
-        .filter(m => m.groupId === naturalGroupId && (m.boardNumber === null || m.boardNumber === boardNumber))
-        .sort((a, b) => a.order - b.order)
-    : [];
+  const isBoardRotation = (tournament.settings as any)?.groupScheduleMode === "board_rotation" &&
+    Number.isInteger((tournament.settings as any)?.numberOfBoards) &&
+    ((tournament.settings as any)?.numberOfBoards || 0) > 0;
+  const groupStageProgress = data.groupStageProgress ?? {
+    total: 0,
+    completed: 0,
+    remaining: 0,
+    isComplete: true,
+  };
 
-  const nextUpMatch = adminAssigned[0] || naturalGroupQueue[0] || null;
+  const { nextUpMatch, upcomingMatches } = selectBoardPendingQueue(matches, {
+    boardNumber,
+    naturalGroupId,
+    isBoardRotation,
+    knockoutUnlocked: groupStageProgress.isComplete,
+  });
 
   const waitingMatches = matches.filter(m => m.status === 'PENDING' && (!m.playerAId || !m.playerBId));
   const inProgressMatch = matches.find(m => m.status === 'IN_PROGRESS');
-
-  const isTPContext =
-    (inProgressMatch ? isTPMatch(inProgressMatch) : false) ||
-    (nextUpMatch ? isTPMatch(nextUpMatch) : false);
-
-  const upcomingMatches = [
-    ...naturalGroupQueue.filter(m => m !== nextUpMatch),
-    ...adminAssigned.filter(m => m !== nextUpMatch && !naturalGroupQueue.includes(m)),
-  ].filter(m => isTPMatch(m) === isTPContext);
 
 
   const handleTapMatch = (matchId: number) => {
@@ -2693,7 +2721,7 @@ export default function ScorerPage() {
                 <span className={isTPMatch(inProgressMatch) ? "w-3 h-3 bg-amber-500 rounded-full animate-pulse" : "w-3 h-3 bg-green-500 rounded-full animate-pulse"} />
                 Now Playing
                 {isTPMatch(inProgressMatch) && (
-                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">{getConsolationBadgeLabel(inProgressMatch)}</Badge>
                 )}
                 <Badge variant="secondary" className="ml-auto text-xs">{getMatchTypeLabel(inProgressMatch)}</Badge>
               </CardTitle>
@@ -2768,7 +2796,7 @@ export default function ScorerPage() {
                 <Play className={isTPMatch(nextUpMatch) ? "w-5 h-5 text-amber-600" : "w-5 h-5 text-primary"} />
                 Next Up
                 {isTPMatch(nextUpMatch) && (
-                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">{getConsolationBadgeLabel(nextUpMatch)}</Badge>
                 )}
                 <Badge variant="secondary" className="ml-auto text-xs">{getMatchTypeLabel(nextUpMatch)}</Badge>
               </CardTitle>
@@ -2808,7 +2836,51 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {!inProgressMatch && !nextUpMatch && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
+        {tournament.status === 'NOT_STARTED' && (
+          <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-tournament-start">
+            <CardContent className="py-12 text-center space-y-3">
+              <div className="w-14 h-14 rounded-full bg-primary/10 text-primary flex items-center justify-center mx-auto">
+                <Target className="w-7 h-7" />
+              </div>
+              <div className="flex items-center justify-center gap-2">
+                <Badge variant="outline" className="text-xs">Board {data.boardNumber}</Badge>
+                <Badge
+                  variant="outline"
+                  className={isConnected ? "text-xs text-green-600 border-green-300 gap-1" : "text-xs text-amber-600 border-amber-300 gap-1"}
+                  data-testid="badge-prestart-connection"
+                >
+                  {isConnected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+                  {isConnected ? "Connected" : "Reconnecting..."}
+                </Badge>
+              </div>
+              <h2 className="text-xl font-bold" data-testid="text-waiting-tournament-start">
+                Waiting for tournament to start
+              </h2>
+              <p className="text-muted-foreground max-w-sm mx-auto">
+                Matches will appear automatically once the organiser starts the tournament.
+              </p>
+            </CardContent>
+          </Card>
+        )}
+
+        {tournament.status !== 'NOT_STARTED' && !inProgressMatch && !nextUpMatch && !groupStageProgress.isComplete && (
+          <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-group-stage">
+            <CardContent className="py-12 text-center space-y-2">
+              <Loader2 className="w-12 h-12 text-primary mx-auto mb-3 animate-spin" />
+              <h2 className="text-xl font-bold">Waiting for Remaining Group Matches</h2>
+              <p className="text-muted-foreground">
+                Waiting for remaining group-stage matches to finish.
+              </p>
+              {groupStageProgress.total > 0 && (
+                <p className="text-sm font-medium text-primary" data-testid="text-group-stage-progress">
+                  {groupStageProgress.completed} of {groupStageProgress.total} group-stage matches complete
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {tournament.status !== 'NOT_STARTED' && !inProgressMatch && !nextUpMatch && groupStageProgress.isComplete && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
           <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-for-assignment">
             <CardContent className="py-12 text-center">
               <Loader2 className="w-12 h-12 text-primary mx-auto mb-4 animate-spin" />
@@ -2818,7 +2890,7 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
+        {tournament.status !== 'NOT_STARTED' && groupStageProgress.isComplete && allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
           <Card className="border-2 border-dashed" data-testid="card-all-done">
             <CardContent className="py-12 text-center">
               <Trophy className="w-12 h-12 text-yellow-500 mx-auto mb-4" />
@@ -2836,10 +2908,11 @@ export default function ScorerPage() {
             <CardContent className="p-0">
               <div className="divide-y">
                 {upcomingMatches.map((match) => {
+                  const canStartEarlyKnockout = !inProgressMatch && !match.groupId && Boolean(match.playerAId && match.playerBId);
                   return (
                     <div
                       key={match.id}
-                      className="flex items-center p-4 w-full"
+                      className="flex items-center p-4 w-full gap-3"
                       data-testid={`row-upcoming-match-${match.id}`}
                     >
                       <div className="flex-1 flex flex-col items-center gap-1">
@@ -2855,6 +2928,19 @@ export default function ScorerPage() {
                           </span>
                         )}
                       </div>
+                      {canStartEarlyKnockout && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleTapMatch(match.id)}
+                          disabled={startMatchMutation.isPending}
+                          className="shrink-0"
+                          data-testid={`button-start-upcoming-${match.id}`}
+                        >
+                          <Play className="w-3.5 h-3.5 mr-1" />
+                          Start
+                        </Button>
+                      )}
                     </div>
                   );
                 })}

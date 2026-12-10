@@ -4,6 +4,19 @@ import { QRCodeSVG } from "qrcode.react";
 import { useTournament, useTournamentShare, useBulkUpdatePlayers, useDeleteTournament } from "@/hooks/use-tournaments";
 import { useUser } from "@/hooks/use-auth";
 import { calcStandings } from "@/lib/standings";
+import {
+  formatKnockoutSlotLabel,
+  getGroupToKnockoutPairings,
+  isConsolationRound,
+  isThirdFourthPlaceRound,
+} from "@shared/third-fourth-place-bracket";
+import {
+  formatGroupSizeSummary,
+  getEffectiveTournamentCapacity,
+  isByePlayer,
+  validateAttendanceForStart,
+} from "@shared/bye-utils";
+import { getConfiguredTournamentBoardCount, getGroupStageProgress, selectBoardPendingQueue } from "@shared/board-queue";
 import { LayoutShell } from "@/components/layout-shell";
 import { MatchScoreInput } from "@/components/match-score-input";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -40,7 +53,10 @@ import {
   Unlock,
   Link as LinkIcon,
   Monitor,
-  ShieldAlert
+  ShieldAlert,
+  Play,
+  ArrowUp,
+  ArrowDown
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -98,6 +114,7 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import type { Match, Player, GroupMembership, BoardSession } from "@shared/schema";
 import { cn } from "@/lib/utils";
 import { PostMatchOverlaySettings } from "@/components/post-match-overlay-settings";
+import { PreStartConfigEditor } from "@/components/tournament-config-editor";
 
 function InlineScorerEdit({ matchId, tournamentId, currentName, isLegacy }: { matchId: number; tournamentId: number; currentName: string | null; isLegacy?: boolean }) {
   const [editing, setEditing] = useState(false);
@@ -445,12 +462,24 @@ export default function TournamentDetail() {
     enabled: !!tournamentId,
   });
 
+  const [newPlayerName, setNewPlayerName] = useState("");
+  const [isAddingPlayer, setIsAddingPlayer] = useState(false);
+  const [isBulkAddOpen, setIsBulkAddOpen] = useState(false);
+  const [bulkAddInput, setBulkAddInput] = useState("");
+  const [isStartDialogOpen, setIsStartDialogOpen] = useState(false);
+  const [isStartingTournament, setIsStartingTournament] = useState(false);
+  const [activeTab, setActiveTab] = useState<string | null>(null);
+
   useEffect(() => {
     if (data?.tournament) {
       setRenameName(data.tournament.name);
       setSelectedLeagueId(data.tournament.leagueId?.toString() || "none");
+      if (activeTab === null) {
+        const isNotStarted = data.tournament.status === "NOT_STARTED" && !data.tournament.isLegacy;
+        setActiveTab(isNotStarted ? "players" : "live");
+      }
     }
-  }, [data?.tournament]);
+  }, [data?.tournament, activeTab]);
 
   const addCollaboratorMutation = useMutation({
     mutationFn: async (email: string) => {
@@ -543,13 +572,112 @@ export default function TournamentDetail() {
     );
   }
 
-  const { tournament, players, matches, groups, groupMemberships = [], ownerName = '', isOwner = true, isCollaborator = false, isSuperUserViewing = false, playerWinningLegDarts = {}, tournamentsAttended = {} } = data as any;
+  const { tournament, players, matches, groups, groupMemberships = [], ownerName = '', isOwner = true, isCollaborator = false, isSuperUserViewing = false, playerWinningLegDarts = {}, playerRecordedWinningLegs = {}, tournamentsAttended = {} } = data as any;
+
+  const realPlayers = (players as Player[]).filter((p: any) => !isByePlayer(p));
+  const byePlayers = (players as Player[]).filter((p: any) => isByePlayer(p));
+  const isPreStart = tournament.status === "NOT_STARTED" && !tournament.isLegacy;
+  const targetCapacity = getEffectiveTournamentCapacity(tournament, realPlayers.length);
+  const unfilledPositions = Math.max(0, targetCapacity - realPlayers.length);
+  const startValidation = validateAttendanceForStart(
+    tournament.type,
+    tournament.settings as any,
+    realPlayers.length,
+    targetCapacity,
+  );
+  const orderedPreStartPlayers = [...realPlayers].sort((a, b) => {
+    const seedA = a.seed ?? Number.MAX_SAFE_INTEGER;
+    const seedB = b.seed ?? Number.MAX_SAFE_INTEGER;
+    if (seedA !== seedB) return seedA - seedB;
+    return a.id - b.id;
+  });
 
   const augmentedPlayers = (players as any[]).map((p: any) => ({
     ...p,
     winningLegDarts: playerWinningLegDarts[p.id] ?? null,
+    recordedWinningLegs: playerRecordedWinningLegs[p.id] ?? null,
     tournamentsAttended: tournamentsAttended[p.name?.replace(/\s+/g, ' ').toLowerCase().trim()] ?? 0,
   }));
+
+  const handleAddSinglePlayer = async () => {
+    const trimmed = newPlayerName.trim();
+    if (!trimmed) return;
+    setIsAddingPlayer(true);
+    try {
+      await apiRequest("POST", `/api/tournaments/${tournamentId}/players`, { name: trimmed });
+      setNewPlayerName("");
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+      toast({ title: "Player Registered", description: `${trimmed} has been added.` });
+    } catch (err: any) {
+      toast({ title: "Could not add player", description: err?.message || "Failed to register player.", variant: "destructive" });
+    } finally {
+      setIsAddingPlayer(false);
+    }
+  };
+
+  const handleBulkAddPlayers = async () => {
+    const names = bulkAddInput.split("\n").map(n => n.trim()).filter(n => n.length > 0);
+    if (names.length === 0) return;
+    setIsAddingPlayer(true);
+    try {
+      await apiRequest("POST", `/api/tournaments/${tournamentId}/players/bulk`, {
+        players: names.map(name => ({ name })),
+        replace: false,
+      });
+      setBulkAddInput("");
+      setIsBulkAddOpen(false);
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+      toast({ title: "Players Added", description: `${names.length} player${names.length === 1 ? "" : "s"} registered.` });
+    } catch (err: any) {
+      toast({ title: "Could not add players", description: err?.message || "Failed to register players.", variant: "destructive" });
+    } finally {
+      setIsAddingPlayer(false);
+    }
+  };
+
+  const handleSwapPlayerSeed = async (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= orderedPreStartPlayers.length) return;
+    const current = orderedPreStartPlayers[index];
+    const neighbor = orderedPreStartPlayers[targetIdx];
+    const currentSeed = current.seed ?? index + 1;
+    const neighborSeed = neighbor.seed ?? targetIdx + 1;
+    try {
+      await Promise.all([
+        apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${current.id}`, { seed: neighborSeed }),
+        apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${neighbor.id}`, { seed: currentSeed }),
+      ]);
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+    } catch {
+      toast({ title: "Error", description: "Failed to reorder players.", variant: "destructive" });
+    }
+  };
+
+  const handleStartTournament = async () => {
+    setIsStartingTournament(true);
+    try {
+      const res = await apiRequest("POST", `/api/tournaments/${tournamentId}/start`, {});
+      const result = await res.json();
+      setIsStartDialogOpen(false);
+      setActiveTab("live");
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
+      toast({
+        title: "Tournament Started",
+        description: result.byeCount > 0
+          ? `Started with ${result.realPlayerCount} players and ${result.byeCount} automatic BYE${result.byeCount === 1 ? "" : "s"}.`
+          : `Started with ${result.realPlayerCount} players.`,
+      });
+    } catch (err: any) {
+      toast({
+        title: "Could not start tournament",
+        description: err?.message || "Failed to start tournament.",
+        variant: "destructive",
+      });
+    } finally {
+      setIsStartingTournament(false);
+    }
+  };
 
   const withSuperUserConfirm = (label: string, fn: () => void) => {
     if (isSuperUserViewing) {
@@ -567,7 +695,7 @@ export default function TournamentDetail() {
     toast({ title: "Link copied to clipboard" });
   };
 
-  const maxPlayers = players.length;
+  const maxPlayers = targetCapacity;
 
   const handleBulkUpdate = () => {
     const names = bulkInput.split("\n").map(n => n.trim()).filter(n => n !== "");
@@ -605,7 +733,7 @@ export default function TournamentDetail() {
 
   const groupMatchData = (() => {
     const groupMatches = matches.filter((m: any) => m.stage === "GROUP");
-    const nonGroupMatches = matches.filter((m: any) => m.stage !== "GROUP" && !m.roundKey?.startsWith('TP_'));
+    const nonGroupMatches = matches.filter((m: any) => m.stage !== "GROUP" && !isConsolationRound(m.roundKey));
 
     const byGroup: { group: any; rounds: { roundKey: string; matches: any[] }[] }[] = [];
 
@@ -665,7 +793,7 @@ export default function TournamentDetail() {
   const knockoutSlotLabels = (() => {
     const knockoutMatches = matches.filter((m: any) =>
       m.stage === 'KNOCKOUT' &&
-      !m.roundKey?.startsWith('TP_') &&
+      !isConsolationRound(m.roundKey) &&
       m.roundKey !== 'BRONZE',
     );
     if (knockoutMatches.length === 0) return {};
@@ -692,48 +820,22 @@ export default function TournamentDetail() {
 
     const firstRoundKey = roundKeys[0];
     const firstRoundMatches = sorted.filter((m: any) => m.roundKey === firstRoundKey);
-
-    const groupCount = groups.length;
-    const pairings: { a: string; b: string }[] = [];
-
-    const isSeeded = !!settings?.seeded;
-    const isBoardRotation = settings?.groupScheduleMode === 'board_rotation';
-
-    if (isSeeded && isBoardRotation && groupCount === 8) {
-      // Mirror pairings: A1 vs H2, B1 vs G2, C1 vs F2, D1 vs E2,
-      //                  E1 vs D2, F1 vs C2, G1 vs B2, H1 vs A2
-      for (let i = 0; i < 8; i++) {
-        const oppIdx = 7 - i;
-        pairings.push({ a: `1st ${groups[i].name}`, b: `2nd ${groups[oppIdx].name}` });
-      }
-    } else if (groupCount === 4) {
-      // QF1: 1st Group A vs 2nd Group B
-      pairings.push({ a: `1st ${groups[0].name}`, b: `2nd ${groups[1].name}` });
-      // QF2: 2nd Group C vs 1st Group D
-      pairings.push({ a: `2nd ${groups[2].name}`, b: `1st ${groups[3].name}` });
-      // QF3: 1st Group C vs 2nd Group D
-      pairings.push({ a: `1st ${groups[2].name}`, b: `2nd ${groups[3].name}` });
-      // QF4: 2nd Group A vs 1st Group B
-      pairings.push({ a: `2nd ${groups[0].name}`, b: `1st ${groups[1].name}` });
-    } else {
-      for (let i = 0; i < groupCount; i += 2) {
-        const oppIdx = i + 1;
-        if (oppIdx < groupCount) {
-          pairings.push(
-            { a: `1st ${groups[i].name}`, b: `2nd ${groups[oppIdx].name}` },
-            { a: `2nd ${groups[i].name}`, b: `1st ${groups[oppIdx].name}` },
-          );
-        } else {
-          pairings.push(
-            { a: `1st ${groups[i].name}`, b: `2nd ${groups[i].name}` },
-          );
-        }
-      }
-    }
+    const orderedGroups = [...groups].sort((a: any, b: any) => a.id - b.id);
+    const slotPairings = getGroupToKnockoutPairings(
+      orderedGroups.length,
+      firstRoundMatches.length,
+      settings,
+    );
 
     firstRoundMatches.forEach((match: any, idx: number) => {
-      labels[match.id] = idx < pairings.length
-        ? pairings[idx]
+      const pairing = slotPairings[idx];
+      labels[match.id] = pairing
+        ? {
+            a: formatKnockoutSlotLabel(orderedGroups[pairing.aGroupIdx]?.name, pairing.aPos, false),
+            b: pairing.bGroupIdx < 0
+              ? 'Bye'
+              : formatKnockoutSlotLabel(orderedGroups[pairing.bGroupIdx]?.name, pairing.bPos, false),
+          }
         : { a: 'TBD', b: 'TBD' };
       matchRefs[match.id] = `${getRoundDisplayName(firstRoundKey)} ${idx + 1}`;
     });
@@ -760,9 +862,17 @@ export default function TournamentDetail() {
   })();
 
   const tpMatchData = (() => {
-    const tpMatches = matches.filter((m: any) => m.roundKey?.startsWith('TP_'));
+    const tpMatches = matches.filter((m: any) => isConsolationRound(m.roundKey));
     if (tpMatches.length === 0) return [];
-    const tpRoundOrder: Record<string, number> = { 'TP_QF': 1, 'TP_SF': 2, 'TP_F': 3 };
+    const tpRoundOrder: Record<string, number> = {
+      'T34_R16': 1,
+      'TP_QF': 2,
+      'T34_QF': 2,
+      'TP_SF': 3,
+      'T34_SF': 3,
+      'TP_F': 4,
+      'T34_F': 4,
+    };
     const roundKeys = Array.from(new Set(tpMatches.map((m: any) => m.roundKey))) as string[];
     roundKeys.sort((a, b) => (tpRoundOrder[a] || 0) - (tpRoundOrder[b] || 0));
     return roundKeys.map(rk => ({
@@ -771,21 +881,51 @@ export default function TournamentDetail() {
     }));
   })();
 
+  const getTpRoundDisplayName = (roundKey: string): string => {
+    switch (roundKey) {
+      case 'T34_R16': return 'Round of 16';
+      case 'TP_QF':
+      case 'T34_QF': return 'Quarter-Finals';
+      case 'TP_SF':
+      case 'T34_SF': return 'Semi-Finals';
+      case 'TP_F':
+      case 'T34_F': return 'Final';
+      default: return roundKey;
+    }
+  };
+
   const tpSlotLabels = (() => {
     const labels: Record<number, { a: string; b: string }> = {};
     const tpFirstRound = tpMatchData[0];
     if (!tpFirstRound || groups.length === 0) return labels;
     const matchRefs: Record<number, string> = {};
-    const fullMatches = groups.length - tpFirstRound.matches.length;
+    const isT34 = isThirdFourthPlaceRound(tpFirstRound.roundKey);
+    const orderedGroups = [...groups].sort((a: any, b: any) => a.id - b.id);
+    const t34Pairings = isT34
+      ? getGroupToKnockoutPairings(orderedGroups.length, tpFirstRound.matches.length, settings)
+      : [];
+    const fullMatches = orderedGroups.length - tpFirstRound.matches.length;
     tpFirstRound.matches.forEach((match: any, idx: number) => {
-      const isFullMatch = idx < fullMatches;
-      const grpA = groups[isFullMatch ? idx * 2 : fullMatches + idx];
-      const grpB = isFullMatch ? groups[idx * 2 + 1] : undefined;
-      labels[match.id] = {
-        a: grpA ? `3rd ${grpA.name}` : 'TBD',
-        b: grpB ? `3rd ${grpB.name}` : 'Bye',
-      };
-      matchRefs[match.id] = `${tpFirstRound.roundKey} ${idx + 1}`;
+      if (isT34) {
+        const pairing = t34Pairings[idx];
+        labels[match.id] = pairing
+          ? {
+              a: formatKnockoutSlotLabel(orderedGroups[pairing.aGroupIdx]?.name, pairing.aPos, true),
+              b: pairing.bGroupIdx < 0
+                ? 'Bye'
+                : formatKnockoutSlotLabel(orderedGroups[pairing.bGroupIdx]?.name, pairing.bPos, true),
+            }
+          : { a: 'TBD', b: 'TBD' };
+      } else {
+        const isFullMatch = idx < fullMatches;
+        const grpA = orderedGroups[isFullMatch ? idx * 2 : fullMatches + idx];
+        const grpB = isFullMatch ? orderedGroups[idx * 2 + 1] : undefined;
+        labels[match.id] = {
+          a: grpA ? `3rd ${grpA.name}` : 'TBD',
+          b: grpB ? `3rd ${grpB.name}` : 'Bye',
+        };
+      }
+      matchRefs[match.id] = `${getTpRoundDisplayName(tpFirstRound.roundKey)} ${idx + 1}`;
     });
     for (let r = 1; r < tpMatchData.length; r++) {
       const prevMatches = tpMatchData[r - 1].matches;
@@ -797,20 +937,13 @@ export default function TournamentDetail() {
           a: prev1 ? `Winner of ${matchRefs[prev1.id]}` : 'TBD',
           b: prev2 ? `Winner of ${matchRefs[prev2.id]}` : 'TBD',
         };
-        matchRefs[match.id] = tpMatchData[r].roundKey === 'TP_F' ? 'TP Final' : `${tpMatchData[r].roundKey} ${idx + 1}`;
+        matchRefs[match.id] = (tpMatchData[r].roundKey === 'TP_F' || tpMatchData[r].roundKey === 'T34_F')
+          ? 'Consolation Final'
+          : `${getTpRoundDisplayName(tpMatchData[r].roundKey)} ${idx + 1}`;
       });
     }
     return labels;
   })();
-
-  const getTpRoundDisplayName = (roundKey: string): string => {
-    switch (roundKey) {
-      case 'TP_QF': return 'Quarter-Finals';
-      case 'TP_SF': return 'Semi-Finals';
-      case 'TP_F': return 'Final';
-      default: return roundKey;
-    }
-  };
 
   const groupStandings = groups.length > 0
     ? groups.map((group: any) => {
@@ -943,6 +1076,7 @@ export default function TournamentDetail() {
   const getCurrentBoardNumber = (match: any) =>
     match.boardNumber ?? match.effectiveBoardNumber ??
     (match.stage === 'GROUP' ? getNaturalBoardNumber(match.groupId) : null);
+  const groupStageProgress = getGroupStageProgress(matches);
   const renderKnockoutBoardControl = (
     match: any,
     playerAName: string,
@@ -950,7 +1084,7 @@ export default function TournamentDetail() {
     bracketName: string,
   ) => {
     const currentBoardNumber = getCurrentBoardNumber(match);
-    if (match.status !== "PENDING") {
+    if (match.status !== "PENDING" || !groupStageProgress.isComplete) {
       return currentBoardNumber ? (
         <Badge variant="outline" className="text-xs gap-1">
           <Monitor className="w-3 h-3" /> Board {currentBoardNumber}
@@ -1324,7 +1458,11 @@ export default function TournamentDetail() {
                 >
                   <div className="bg-amber-600 px-4 py-2 flex items-center justify-between gap-2">
                     <span className="text-white font-bold text-sm">
-                      {roundKey === 'TP_F' ? '3rd Place Final' : `${getTpRoundDisplayName(roundKey)} ${matchIdx + 1}`}
+                      {roundKey === 'TP_F'
+                        ? '3rd Place Final'
+                        : roundKey === 'T34_F'
+                          ? '3rd & 4th Place Final'
+                          : `${getTpRoundDisplayName(roundKey)} ${matchIdx + 1}`}
                     </span>
                     {match.status === 'COMPLETED' && (
                       <Badge variant="secondary" className="text-xs">Completed</Badge>
@@ -1415,7 +1553,10 @@ export default function TournamentDetail() {
   const isMultiStage = tournament.type === 'MULTI_STAGE';
   const liveMatches = matches.filter((m: any) => m.status === 'IN_PROGRESS');
   const hasThirdPlaceBracket = isMultiStage && settings.enableThirdPlaceBracket === true;
-  const tabCount = 4 + (isMultiStage ? 1 : 0) + (hasThirdPlaceBracket ? 1 : 0);
+  const hasThirdAndFourthPlaceBracket = isMultiStage && settings.enableThirdAndFourthPlaceBracket === true;
+  const hasConsolationBracket = hasThirdPlaceBracket || hasThirdAndFourthPlaceBracket;
+  const consolationTitle = hasThirdAndFourthPlaceBracket ? "3rd & 4th Place" : "3rd Place";
+  const tabCount = 4 + (isMultiStage ? 1 : 0) + (hasConsolationBracket ? 1 : 0);
 
   const matchesByOrder = [...matches].sort((a: any, b: any) => (a.order ?? 0) - (b.order ?? 0));
 
@@ -1440,16 +1581,17 @@ export default function TournamentDetail() {
     const boardNum = idx + 1;
     const activeMatch = matchesByOrder.find((m: any) =>
       m.status === 'IN_PROGRESS' &&
-      (m.boardNumber === boardNum || (m.groupId === group.id && !m.boardNumber))
+      getCurrentBoardNumber(m) === boardNum
     ) || null;
     const nextMatch = !activeMatch
-      ? (matchesByOrder.find((m: any) => {
-          if (m.status !== 'PENDING' || m.boardNumber !== boardNum) return false;
-          if (String(m.roundKey).startsWith('TP_') && !firstWaveR16Done) return false;
-          return true;
-        })
-        || matchesByOrder.find((m: any) => m.status === 'PENDING' && m.groupId === group.id && !m.boardNumber)
-        || null)
+      ? selectBoardPendingQueue(matchesByOrder, {
+          boardNumber: boardNum,
+          naturalGroupId: group.id,
+          isBoardRotation: validBoardRotation,
+          knockoutUnlocked: groupStageProgress.isComplete,
+          getEffectiveBoard: getCurrentBoardNumber,
+          isAllowed: (m: any) => !(String(m.roundKey).startsWith('TP_') && !firstWaveR16Done),
+        }).nextUpMatch
       : null;
     return { boardNum, group, activeMatch, isLive: !!activeMatch, nextMatch };
   });
@@ -1518,7 +1660,95 @@ export default function TournamentDetail() {
           </div>
         </div>
 
-        <Tabs defaultValue="live" className="space-y-6">
+        {isPreStart && (
+          <Card className="border-primary/30 bg-primary/5" data-testid="banner-prestart-tournament">
+            <CardContent className="py-4 px-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Badge variant="outline" className="bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 font-semibold">
+                    Pre-Start Setup
+                  </Badge>
+                  <span className="text-sm font-semibold text-foreground" data-testid="text-prestart-capacity-pill">
+                    {realPlayers.length} / {targetCapacity} Players Registered
+                  </span>
+                  {unfilledPositions > 0 && (
+                    <span className="text-xs text-muted-foreground">
+                      ({unfilledPositions} unfilled → {unfilledPositions} automatic BYE{unfilledPositions === 1 ? "" : "s"} if started now)
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Register players in the Players tab or edit format settings anytime before starting. No matches or boards are assigned until you click Start Tournament.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 w-full md:w-auto">
+                <Button
+                  size="sm"
+                  className="gap-2 w-full md:w-auto"
+                  onClick={() => setIsStartDialogOpen(true)}
+                  disabled={!startValidation.ok}
+                  data-testid="button-open-start-tournament"
+                >
+                  <Play className="w-4 h-4" />
+                  Start Tournament
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        <Dialog open={isStartDialogOpen} onOpenChange={setIsStartDialogOpen}>
+          <DialogContent className="sm:max-w-[460px]" data-testid="dialog-start-tournament">
+            <DialogHeader>
+              <DialogTitle>Start Tournament?</DialogTitle>
+              <DialogDescription>
+                Review attendance and automatic BYE allocations before generating final groups and fixtures.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3 py-2">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-lg border p-3 bg-muted/30">
+                  <p className="text-xs text-muted-foreground">Capacity</p>
+                  <p className="text-xl font-bold" data-testid="text-start-summary-capacity">{targetCapacity}</p>
+                </div>
+                <div className="rounded-lg border p-3 bg-muted/30">
+                  <p className="text-xs text-muted-foreground">Registered</p>
+                  <p className="text-xl font-bold text-green-600 dark:text-green-400" data-testid="text-start-summary-real">{realPlayers.length}</p>
+                </div>
+                <div className="rounded-lg border p-3 bg-muted/30">
+                  <p className="text-xs text-muted-foreground">Required BYEs</p>
+                  <p className="text-xl font-bold text-amber-600 dark:text-amber-400" data-testid="text-start-summary-byes">{unfilledPositions}</p>
+                </div>
+              </div>
+              {unfilledPositions > 0 ? (
+                <p className="text-xs text-muted-foreground rounded-lg border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 p-3">
+                  {unfilledPositions} BYE placeholder{unfilledPositions === 1 ? "" : "s"} will be distributed evenly across groups. All real-player vs BYE fixtures will be automatically completed using the configured match format before real play begins.
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground rounded-lg border bg-muted/20 p-3">
+                  Full attendance reached ({realPlayers.length} / {targetCapacity}). No BYE placeholders are required.
+                </p>
+              )}
+              {!startValidation.ok && (
+                <p className="text-xs text-destructive font-medium">{startValidation.message}</p>
+              )}
+            </div>
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => setIsStartDialogOpen(false)}>Cancel</Button>
+              <Button
+                onClick={handleStartTournament}
+                disabled={isStartingTournament || !startValidation.ok}
+                className="gap-2"
+                data-testid="button-confirm-start-tournament"
+              >
+                {isStartingTournament ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+                Confirm &amp; Start
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <Tabs value={activeTab ?? (isPreStart ? "players" : "live")} onValueChange={setActiveTab} className="space-y-6">
           <TabsList className={cn("grid w-full", tabCount === 6 ? "lg:w-[720px] grid-cols-6" : tabCount === 5 ? "lg:w-[600px] grid-cols-5" : "lg:w-[600px] grid-cols-4")}>
             <TabsTrigger value="live" data-testid="tab-live" className="gap-1.5">
               <Radio className="w-3.5 h-3.5" />
@@ -1534,8 +1764,8 @@ export default function TournamentDetail() {
                 <TabsTrigger value="groups" data-testid="tab-groups">Groups</TabsTrigger>
                 <TabsTrigger value="standings" data-testid="tab-standings">Standings</TabsTrigger>
                 <TabsTrigger value="knockout" data-testid="tab-knockout">Knockout</TabsTrigger>
-                {hasThirdPlaceBracket && (
-                  <TabsTrigger value="third-place" data-testid="tab-third-place">3rd Place</TabsTrigger>
+                {hasConsolationBracket && (
+                  <TabsTrigger value="third-place" data-testid="tab-third-place">{consolationTitle}</TabsTrigger>
                 )}
               </>
             ) : tournament.type === 'ROUND_ROBIN' ? (
@@ -1563,8 +1793,10 @@ export default function TournamentDetail() {
                           Board {boardNum} — {group.name}
                           {nextMatch && (
                             <div className="flex items-center gap-1.5 ml-auto">
-                              {nextMatch.roundKey?.startsWith('TP_') && (
-                                <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-amber-500 text-amber-600 dark:text-amber-400">3rd Place</Badge>
+                              {isConsolationRound(nextMatch.roundKey) && (
+                                <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-amber-500 text-amber-600 dark:text-amber-400">
+                                  {isThirdFourthPlaceRound(nextMatch.roundKey) ? "3rd & 4th Place" : "3rd Place"}
+                                </Badge>
                               )}
                               {nextMatch.roundKey === 'BRONZE' && (
                                 <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-orange-700 text-orange-800 dark:text-orange-300">Bronze Medal</Badge>
@@ -1603,7 +1835,7 @@ export default function TournamentDetail() {
                 const live = liveScorings.get(match.id);
                 const playerA = getPlayer(match.playerAId);
                 const playerB = getPlayer(match.playerBId);
-                const isTPMatch = match.roundKey?.startsWith('TP_');
+                const isTPMatch = isConsolationRound(match.roundKey);
                 const isBronzeMedalMatch = match.roundKey === 'BRONZE';
                 const headerLabel = match.stage === 'GROUP'
                   ? `Board ${boardNum} — ${group.name}`
@@ -1615,6 +1847,10 @@ export default function TournamentDetail() {
                   : match.roundKey === 'TP_QF' ? `Board ${boardNum} — 3rd Place QF`
                   : match.roundKey === 'TP_SF' ? `Board ${boardNum} — 3rd Place SF`
                   : match.roundKey === 'TP_F' ? `Board ${boardNum} — 3rd Place Final`
+                  : match.roundKey === 'T34_R16' ? `Board ${boardNum} — 3rd & 4th Place R16`
+                  : match.roundKey === 'T34_QF' ? `Board ${boardNum} — 3rd & 4th Place QF`
+                  : match.roundKey === 'T34_SF' ? `Board ${boardNum} — 3rd & 4th Place SF`
+                  : match.roundKey === 'T34_F' ? `Board ${boardNum} — 3rd & 4th Place Final`
                   : `Board ${boardNum}`;
 
                 return (
@@ -1624,7 +1860,9 @@ export default function TournamentDetail() {
                         <span className="w-2.5 h-2.5 bg-green-500 rounded-full animate-pulse" />
                         {headerLabel}
                         {isTPMatch && (
-                          <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-amber-500 text-amber-600 dark:text-amber-400 ml-0.5">3rd Place</Badge>
+                          <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-amber-500 text-amber-600 dark:text-amber-400 ml-0.5">
+                            {isThirdFourthPlaceRound(match.roundKey) ? "3rd & 4th Place" : "3rd Place"}
+                          </Badge>
                         )}
                         {isBronzeMedalMatch && (
                           <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-orange-700 text-orange-800 dark:text-orange-300 ml-0.5">Bronze Medal</Badge>
@@ -1757,7 +1995,9 @@ export default function TournamentDetail() {
                       <TableBody>
                         {standings.map((s: any, idx: number) => {
                           const mainQualifier = idx < 2;
-                          const thirdPlaceQualifier = hasThirdPlaceBracket && idx === 2;
+                          const thirdPlaceQualifier =
+                            (hasThirdPlaceBracket && idx === 2) ||
+                            (hasThirdAndFourthPlaceBracket && (idx === 2 || idx === 3));
                           const highlighted = mainQualifier || thirdPlaceQualifier;
                           const qualifierRowStyle = mainQualifier
                             ? "bg-green-50 dark:bg-green-950/30"
@@ -1835,21 +2075,293 @@ export default function TournamentDetail() {
             {renderKnockoutMatches()}
           </TabsContent>
 
-          {hasThirdPlaceBracket && (
+          {hasConsolationBracket && (
             <TabsContent value="third-place" className="space-y-6">
               <div className="flex items-center gap-2 mb-2">
                 <div className="w-3 h-3 rounded-full bg-amber-600" />
-                <span className="text-sm font-medium text-muted-foreground">3rd Place Consolation Bracket</span>
+                <span className="text-sm font-medium text-muted-foreground">
+                  {hasThirdAndFourthPlaceBracket ? "3rd & 4th Place Consolation Bracket" : "3rd Place Consolation Bracket"}
+                </span>
               </div>
               {renderThirdPlaceMatches()}
             </TabsContent>
           )}
 
           <TabsContent value="players">
-            {(() => {
+            {isPreStart ? (
+              <div className="space-y-6" data-testid="prestart-players-workspace">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">Configured Capacity</p>
+                      <p className="text-2xl font-bold mt-1" data-testid="stat-configured-capacity">{targetCapacity}</p>
+                      {(tournament.type === "ROUND_ROBIN" || tournament.type === "MULTI_STAGE") && settings.groupCount && (
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          {formatGroupSizeSummary(targetCapacity, settings.groupCount)}
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">Registered Players</p>
+                      <p className="text-2xl font-bold text-green-600 dark:text-green-400 mt-1" data-testid="stat-registered-players">
+                        {realPlayers.length}
+                      </p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">Unfilled Positions</p>
+                      <p className="text-2xl font-bold text-muted-foreground mt-1" data-testid="stat-unfilled-positions">
+                        {unfilledPositions}
+                      </p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="pt-4 pb-3 px-4">
+                      <p className="text-xs text-muted-foreground">BYEs If Started Now</p>
+                      <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 mt-1" data-testid="stat-required-byes">
+                        {unfilledPositions}
+                      </p>
+                    </CardContent>
+                  </Card>
+                </div>
+
+                <Card>
+                  <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <CardTitle className="flex items-center gap-2">
+                        <Users className="w-5 h-5 text-primary" />
+                        Player Registration
+                      </CardTitle>
+                      <p className="text-xs text-muted-foreground mt-1">
+                        Add, rename, seed, or remove players before starting. Unfilled positions stay provisional until you start the tournament.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Dialog open={isBulkAddOpen} onOpenChange={setIsBulkAddOpen}>
+                        <DialogTrigger asChild>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="gap-2"
+                            disabled={unfilledPositions <= 0}
+                            data-testid="button-open-bulk-add"
+                          >
+                            <UserPlus className="w-4 h-4" />
+                            Bulk Paste Players
+                          </Button>
+                        </DialogTrigger>
+                        <DialogContent className="sm:max-w-[500px]">
+                          <DialogHeader>
+                            <DialogTitle>Bulk Add Players</DialogTitle>
+                            <DialogDescription>
+                              Paste player names below, one per line. Up to {unfilledPositions} more player{unfilledPositions === 1 ? "" : "s"} can be added (capacity: {targetCapacity}).
+                            </DialogDescription>
+                          </DialogHeader>
+                          <div className="py-3">
+                            <Textarea
+                              value={bulkAddInput}
+                              onChange={(e) => setBulkAddInput(e.target.value)}
+                              className="min-h-[220px] font-mono"
+                              placeholder={"Player 1\nPlayer 2\nPlayer 3"}
+                              data-testid="textarea-bulk-add-players"
+                            />
+                          </div>
+                          <DialogFooter>
+                            <Button variant="ghost" onClick={() => setIsBulkAddOpen(false)}>Cancel</Button>
+                            <Button
+                              onClick={handleBulkAddPlayers}
+                              disabled={isAddingPlayer || !bulkAddInput.trim()}
+                              data-testid="button-confirm-bulk-add"
+                            >
+                              {isAddingPlayer && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                              Add Players
+                            </Button>
+                          </DialogFooter>
+                        </DialogContent>
+                      </Dialog>
+
+                      <Button
+                        size="sm"
+                        className="gap-2"
+                        onClick={() => setIsStartDialogOpen(true)}
+                        disabled={!startValidation.ok}
+                        data-testid="button-players-tab-start"
+                      >
+                        <Play className="w-4 h-4" />
+                        Start Tournament
+                      </Button>
+                    </div>
+                  </CardHeader>
+
+                  <CardContent className="space-y-4">
+                    {unfilledPositions > 0 ? (
+                      <div className="flex gap-2">
+                        <Input
+                          placeholder="Enter player name..."
+                          value={newPlayerName}
+                          onChange={(e) => setNewPlayerName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddSinglePlayer();
+                            }
+                          }}
+                          className="flex-1"
+                          data-testid="input-register-player-name"
+                        />
+                        <Button
+                          onClick={handleAddSinglePlayer}
+                          disabled={isAddingPlayer || !newPlayerName.trim()}
+                          className="gap-1.5"
+                          data-testid="button-register-player"
+                        >
+                          {isAddingPlayer ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                          Add Player
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 px-3.5 py-2.5 text-xs">
+                        <span className="text-foreground">
+                          Tournament is at full capacity ({realPlayers.length} / {targetCapacity} players). Need more spots?
+                        </span>
+                        {isOwner && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 text-xs"
+                            onClick={() => setIsSettingsDialogOpen(true)}
+                            data-testid="button-increase-capacity-from-players"
+                          >
+                            Increase Capacity in Settings
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
+                    {orderedPreStartPlayers.length === 0 ? (
+                      <div className="text-center py-10 border border-dashed rounded-xl text-muted-foreground space-y-2" data-testid="empty-prestart-players">
+                        <Users className="w-8 h-8 mx-auto opacity-40" />
+                        <p className="text-sm font-medium text-foreground">No players registered yet</p>
+                        <p className="text-xs">
+                          Add players above one by one or use Bulk Paste Players. You can register players anytime before the event.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border divide-y">
+                        {orderedPreStartPlayers.map((player: Player, idx: number) => (
+                          <div
+                            key={player.id}
+                            className="flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-muted/30 transition-colors"
+                            data-testid={`prestart-player-row-${player.id}`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0 flex-1">
+                              <span className="w-7 h-7 rounded-md bg-muted flex items-center justify-center font-mono text-xs font-semibold text-muted-foreground shrink-0">
+                                {idx + 1}
+                              </span>
+                              {editingPlayerId === player.id ? (
+                                <div className="flex items-center gap-1.5 flex-1 max-w-xs">
+                                  <Input
+                                    value={editingPlayerName}
+                                    onChange={(e) => setEditingPlayerName(e.target.value)}
+                                    onKeyDown={async (e) => {
+                                      if (e.key === "Enter" && editingPlayerName.trim()) {
+                                        await apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${player.id}`, { name: editingPlayerName.trim() });
+                                        queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+                                        setEditingPlayerId(null);
+                                        toast({ title: "Player Updated" });
+                                      }
+                                      if (e.key === "Escape") setEditingPlayerId(null);
+                                    }}
+                                    className="h-8 text-sm"
+                                    autoFocus
+                                  />
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-8 w-8"
+                                    onClick={async () => {
+                                      if (!editingPlayerName.trim()) return;
+                                      await apiRequest("PATCH", `/api/tournaments/${tournamentId}/players/${player.id}`, { name: editingPlayerName.trim() });
+                                      queryClient.invalidateQueries({ queryKey: ["/api/tournaments/:id", tournamentId] });
+                                      setEditingPlayerId(null);
+                                      toast({ title: "Player Updated" });
+                                    }}
+                                  >
+                                    <Check className="w-4 h-4 text-green-600" />
+                                  </Button>
+                                </div>
+                              ) : (
+                                <span className="font-medium text-sm truncate">{player.name}</span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground"
+                                onClick={() => handleSwapPlayerSeed(idx, -1)}
+                                disabled={idx === 0}
+                                title="Move seed up"
+                                data-testid={`button-seed-up-${player.id}`}
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground"
+                                onClick={() => handleSwapPlayerSeed(idx, 1)}
+                                disabled={idx === orderedPreStartPlayers.length - 1}
+                                title="Move seed down"
+                                data-testid={`button-seed-down-${player.id}`}
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                                onClick={() => {
+                                  setEditingPlayerId(player.id);
+                                  setEditingPlayerName(player.name);
+                                }}
+                                title="Rename player"
+                                data-testid={`button-prestart-edit-${player.id}`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                onClick={() => handleDeletePlayer(player.id)}
+                                title="Remove player"
+                                data-testid={`button-prestart-delete-${player.id}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            ) : (() => {
+              const isV2Policy = settings.consolationPointsPolicy === 'v2';
               const getPlayerBestRound = (playerId: number) => {
                 const roundPriority: Record<string, number> = { 'F': 5, 'SF': 4, 'QF': 3, 'R16': 2, 'R32': 1, 'group': 0 };
-                const tpPriority: Record<string, number> = { 'TP_F': 3, 'TP_SF': 2, 'TP_QF': 1 };
+                const tpPriority: Record<string, number> = {
+                  'TP_F': 4, 'T34_F': 4,
+                  'TP_SF': 3, 'T34_SF': 3,
+                  'TP_QF': 2, 'T34_QF': 2,
+                  'T34_R16': 1,
+                };
                 let bestRound = 'group';
                 let bestPriority = 0;
                 let tpBestRound = 'group';
@@ -1862,7 +2374,7 @@ export default function TournamentDetail() {
                 );
                 for (const m of allPlayerMatches) {
                   if (m.stage === 'KNOCKOUT') {
-                    if (!m.roundKey?.startsWith('TP_')) {
+                    if (!isConsolationRound(m.roundKey)) {
                       const priority = roundPriority[m.roundKey] || 0;
                       if (priority > bestPriority) {
                         bestPriority = priority;
@@ -1879,7 +2391,7 @@ export default function TournamentDetail() {
                   if (m.roundKey === 'F' && m.status === 'COMPLETED' && m.winnerId === playerId) {
                     wonFinal = true;
                   }
-                  if (m.roundKey === 'TP_F' && m.status === 'COMPLETED' && m.winnerId === playerId) {
+                  if ((m.roundKey === 'TP_F' || m.roundKey === 'T34_F') && m.status === 'COMPLETED' && m.winnerId === playerId) {
                     wonTpFinal = true;
                   }
                   if (settings.enableBronzeMedalMatch && m.roundKey === 'BRONZE' && m.status === 'COMPLETED') {
@@ -1903,6 +2415,10 @@ export default function TournamentDetail() {
                 if (bestRound === 'TP_F') return wonFinal ? '3rd Place Winner' : '3rd Place R-Up';
                 if (bestRound === 'TP_SF') return '3rd Place SF';
                 if (bestRound === 'TP_QF') return '3rd Place QF';
+                if (bestRound === 'T34_F') return wonFinal ? 'Consolation Winner' : 'Consolation R-Up';
+                if (bestRound === 'T34_SF') return 'Consolation SF';
+                if (bestRound === 'T34_QF') return 'Consolation QF';
+                if (bestRound === 'T34_R16') return 'Consolation R16';
                 return 'Group Stage';
               };
 
@@ -1915,26 +2431,33 @@ export default function TournamentDetail() {
                 if (bestRound === 'QF') return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border-blue-400/30';
                 if (bestRound === 'R16') return 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 border-purple-400/30';
                 if (bestRound === 'R32') return 'bg-teal-100 text-teal-700 dark:bg-teal-900/30 dark:text-teal-400 border-teal-400/30';
-                if (bestRound === 'TP_F' && wonFinal) return 'bg-amber-500 text-white border-amber-600';
-                if (bestRound === 'TP_F') return 'bg-amber-400 text-white border-amber-500';
-                if (bestRound === 'TP_SF') return 'bg-amber-300 text-amber-900 border-amber-400';
-                if (bestRound === 'TP_QF') return 'bg-amber-200 text-amber-900 border-amber-300';
+                if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonFinal) return 'bg-amber-500 text-white border-amber-600';
+                if (bestRound === 'TP_F' || bestRound === 'T34_F') return 'bg-amber-400 text-white border-amber-500';
+                if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 'bg-amber-300 text-amber-900 border-amber-400';
+                if (bestRound === 'TP_QF' || bestRound === 'T34_QF' || bestRound === 'T34_R16') return 'bg-amber-200 text-amber-900 border-amber-300';
                 return 'bg-muted text-muted-foreground border-border';
               };
 
               const getPoints = (bestRound: string, wonFinal: boolean, bronzePlace: 3 | 4 | null) => {
                 if (bestRound === 'F' && wonFinal) return 40;
                 if (bestRound === 'F') return 30;
-                if (bronzePlace === 3) return 25;
+                if (bronzePlace === 3) return isV2Policy ? 20 : 25;
                 if (bronzePlace === 4) return 20;
                 if (bestRound === 'SF') return 20;
                 if (bestRound === 'QF') return 10;
                 if (bestRound === 'R16') return 8;
                 if (bestRound === 'R32') return 6;
-                if (bestRound === 'TP_F' && wonFinal) return 7.5;
-                if (bestRound === 'TP_F') return 7;
-                if (bestRound === 'TP_SF') return 6.5;
-                if (bestRound === 'TP_QF') return 6;
+                if (isV2Policy) {
+                  if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonFinal) return 20;
+                  if (bestRound === 'TP_F' || bestRound === 'T34_F') return 15;
+                  if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 10;
+                  if (bestRound === 'TP_QF' || bestRound === 'T34_QF') return 8;
+                  if (bestRound === 'T34_R16') return 6;
+                }
+                if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonFinal) return 7.5;
+                if (bestRound === 'TP_F' || bestRound === 'T34_F') return 7;
+                if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 6.5;
+                if (bestRound === 'TP_QF' || bestRound === 'T34_QF' || bestRound === 'T34_R16') return 6;
                 return 5;
               };
 
@@ -1948,7 +2471,7 @@ export default function TournamentDetail() {
                 return total;
               };
 
-              const playerResults = players.map((p: Player) => {
+              const playerResults = realPlayers.map((p: Player) => {
                 const { bestRound, wonFinal, bronzePlace } = getPlayerBestRound(p.id);
                 return {
                   ...p,
@@ -1963,7 +2486,12 @@ export default function TournamentDetail() {
               }).sort((a: any, b: any) => b.points - a.points || b.legsWon - a.legsWon);
 
               const getTpPlayerBestRound = (playerId: number) => {
-                const tpPriority: Record<string, number> = { 'TP_F': 3, 'TP_SF': 2, 'TP_QF': 1 };
+                const tpPriority: Record<string, number> = {
+                  'TP_F': 4, 'T34_F': 4,
+                  'TP_SF': 3, 'T34_SF': 3,
+                  'TP_QF': 2, 'T34_QF': 2,
+                  'T34_R16': 1,
+                };
                 let bestRound = 'group';
                 let bestPriority = 0;
                 let wonTpFinal = false;
@@ -1971,14 +2499,14 @@ export default function TournamentDetail() {
                   (m: any) => m.playerAId === playerId || m.playerBId === playerId
                 );
                 for (const m of allPlayerMatches) {
-                  if (m.stage === 'KNOCKOUT' && m.roundKey?.startsWith('TP_')) {
+                  if (m.stage === 'KNOCKOUT' && isConsolationRound(m.roundKey)) {
                     const priority = tpPriority[m.roundKey] || 0;
                     if (priority > bestPriority) {
                       bestPriority = priority;
                       bestRound = m.roundKey;
                     }
                   }
-                  if (m.roundKey === 'TP_F' && m.status === 'COMPLETED' && m.winnerId === playerId) {
+                  if ((m.roundKey === 'TP_F' || m.roundKey === 'T34_F') && m.status === 'COMPLETED' && m.winnerId === playerId) {
                     wonTpFinal = true;
                   }
                 }
@@ -1986,30 +2514,39 @@ export default function TournamentDetail() {
               };
 
               const getTpPositionLabel = (bestRound: string, wonTpFinal: boolean) => {
-                if (bestRound === 'TP_F') return wonTpFinal ? 'TP Winner' : 'TP Runner-Up';
-                if (bestRound === 'TP_SF') return 'TP Semi-Final';
-                if (bestRound === 'TP_QF') return 'TP Quarter-Final';
+                if (bestRound === 'TP_F' || bestRound === 'T34_F') return wonTpFinal ? 'Consolation Winner' : 'Consolation R-Up';
+                if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 'Consolation SF';
+                if (bestRound === 'TP_QF' || bestRound === 'T34_QF') return 'Consolation QF';
+                if (bestRound === 'T34_R16') return 'Consolation R16';
                 return 'Group Stage';
               };
 
               const getTpBadgeColor = (bestRound: string, wonTpFinal: boolean) => {
-                if (bestRound === 'TP_F' && wonTpFinal) return 'bg-amber-500 text-white border-amber-600';
-                if (bestRound === 'TP_F') return 'bg-amber-400 text-white border-amber-500';
-                if (bestRound === 'TP_SF') return 'bg-amber-300 text-amber-900 border-amber-400';
-                if (bestRound === 'TP_QF') return 'bg-amber-200 text-amber-900 border-amber-300';
+                if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonTpFinal) return 'bg-amber-500 text-white border-amber-600';
+                if (bestRound === 'TP_F' || bestRound === 'T34_F') return 'bg-amber-400 text-white border-amber-500';
+                if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 'bg-amber-300 text-amber-900 border-amber-400';
+                if (bestRound === 'TP_QF' || bestRound === 'T34_QF' || bestRound === 'T34_R16') return 'bg-amber-200 text-amber-900 border-amber-300';
                 return 'bg-muted text-muted-foreground border-border';
               };
 
               const getTpPoints = (bestRound: string, wonTpFinal: boolean) => {
-                if (bestRound === 'TP_F' && wonTpFinal) return 7.5;
-                if (bestRound === 'TP_F') return 7;
-                if (bestRound === 'TP_SF') return 6.5;
-                if (bestRound === 'TP_QF') return 6;
+                if (isV2Policy) {
+                  if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonTpFinal) return 20;
+                  if (bestRound === 'TP_F' || bestRound === 'T34_F') return 15;
+                  if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 10;
+                  if (bestRound === 'TP_QF' || bestRound === 'T34_QF') return 8;
+                  if (bestRound === 'T34_R16') return 6;
+                  return 5;
+                }
+                if ((bestRound === 'TP_F' || bestRound === 'T34_F') && wonTpFinal) return 7.5;
+                if (bestRound === 'TP_F' || bestRound === 'T34_F') return 7;
+                if (bestRound === 'TP_SF' || bestRound === 'T34_SF') return 6.5;
+                if (bestRound === 'TP_QF' || bestRound === 'T34_QF' || bestRound === 'T34_R16') return 6;
                 return 5;
               };
 
-              const tpPlayerResults = hasThirdPlaceBracket
-                ? players
+              const tpPlayerResults = hasConsolationBracket
+                ? realPlayers
                     .map((p: Player) => {
                       const { bestRound, wonTpFinal, inTp } = getTpPlayerBestRound(p.id);
                       return {
@@ -2227,7 +2764,7 @@ export default function TournamentDetail() {
                 </Card>
               );
 
-              if (!hasThirdPlaceBracket) {
+              if (!hasConsolationBracket) {
                 return mainResultsCard;
               }
 
@@ -2236,7 +2773,9 @@ export default function TournamentDetail() {
                   <Tabs defaultValue="main-results">
                     <TabsList className="w-full sm:w-auto">
                       <TabsTrigger value="main-results" className="flex-1 sm:flex-none" data-testid="tab-main-results">Main Tournament</TabsTrigger>
-                      <TabsTrigger value="tp-results" className="flex-1 sm:flex-none" data-testid="tab-tp-results">3rd Place Bracket</TabsTrigger>
+                      <TabsTrigger value="tp-results" className="flex-1 sm:flex-none" data-testid="tab-tp-results">
+                        {hasThirdAndFourthPlaceBracket ? "3rd & 4th Place Bracket" : "3rd Place Bracket"}
+                      </TabsTrigger>
                     </TabsList>
                     <TabsContent value="main-results" className="mt-4">
                       {mainResultsCard}
@@ -2246,7 +2785,7 @@ export default function TournamentDetail() {
                         <CardHeader>
                           <CardTitle className="flex items-center gap-2">
                             <span className="inline-block w-2.5 h-2.5 rounded-full bg-amber-500" />
-                            3rd Place Bracket Results
+                            {hasThirdAndFourthPlaceBracket ? "3rd & 4th Place Bracket Results" : "3rd Place Bracket Results"}
                           </CardTitle>
                         </CardHeader>
                         <CardContent className="p-0 sm:p-6">
@@ -2350,6 +2889,8 @@ export default function TournamentDetail() {
           open={isSettingsDialogOpen}
           onOpenChange={setIsSettingsDialogOpen}
           tournament={tournament}
+          playerCount={realPlayers.length}
+          hasBegun={(data as any)?.hasBegun ?? true}
           isOwner={isOwner}
           isCollaborator={isCollaborator}
           isSuperUserViewing={isSuperUserViewing}
@@ -2567,7 +3108,7 @@ function SharePublicDialog({ open, onOpenChange, tournament, enableShare, regene
 }
 
 function TournamentSettingsDialog({
-  open, onOpenChange, tournament, isOwner, isCollaborator, isSuperUserViewing,
+  open, onOpenChange, tournament, playerCount, hasBegun, isOwner, isCollaborator, isSuperUserViewing,
   ownerName,
   leaguesList, selectedLeagueId, setSelectedLeagueId,
   renameName, setRenameName,
@@ -2578,6 +3119,8 @@ function TournamentSettingsDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   tournament: any;
+  playerCount: number;
+  hasBegun: boolean;
   isOwner: boolean;
   isCollaborator: boolean;
   isSuperUserViewing: boolean;
@@ -2778,6 +3321,18 @@ function TournamentSettingsDialog({
             </>
           )}
 
+          {isOwner && !tournament.isLegacy && (
+            <>
+              <Separator />
+              <PreStartConfigEditor
+                tournament={tournament}
+                playerCount={playerCount}
+                hasBegun={hasBegun}
+                onSaved={() => onOpenChange(false)}
+              />
+            </>
+          )}
+
           {isOwner && (
             <>
               <Separator />
@@ -2930,6 +3485,21 @@ function BoardSessionsDialog({ open, onOpenChange, tournament, groups, matches, 
   const sortedGroups = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
   const [overlaySettingsBoard, setOverlaySettingsBoard] = useState<number | null>(null);
 
+  const tSettings = (tournament.settings as any) || {};
+  const isPreStart = tournament.status === 'NOT_STARTED';
+  const isBoardRotation =
+    tSettings.groupScheduleMode === 'board_rotation' &&
+    Number.isInteger(tSettings.numberOfBoards) &&
+    tSettings.numberOfBoards > 0;
+  const boardCount = getConfiguredTournamentBoardCount(
+    tournament.type,
+    tSettings,
+    sortedGroups.length,
+    matches,
+  );
+  const boardNumbers = Array.from({ length: boardCount }, (_, i) => i + 1);
+  const removedBoardSessions = boardSessions.filter((s: any) => s.boardNumber > boardCount);
+
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
@@ -2940,341 +3510,223 @@ function BoardSessionsDialog({ open, onOpenChange, tournament, groups, matches, 
             Tablet Scoring
           </DialogTitle>
           <DialogDescription>
-            Create scorer tablet sessions for each board. Scan the QR code on a tablet to pair it as a scorer.
+            {isPreStart
+              ? "Pre-start setup: pair tablets and configure OBS overlays now. Matches will appear automatically once you start the tournament."
+              : "Create scorer tablet sessions for each board. Scan the QR code on a tablet to pair it as a scorer."}
           </DialogDescription>
         </DialogHeader>
 
-        {groups.length === 0 ? (() => {
-          const koRoundLabels: Record<string, string> = { QF: 'Quarter Final', SF: 'Semi Final', BRONZE: 'Bronze Medal Match', F: 'Final', GF: 'Grand Final', R64: 'R64', R32: 'R32', R16: 'R16' };
-          const knockoutMatches = [...matches].filter((m: any) => !m.groupId).sort((a: any, b: any) => a.order - b.order);
-          const roundOrder: string[] = [];
-          knockoutMatches.forEach((m: any) => { if (!roundOrder.includes(m.roundKey)) roundOrder.push(m.roundKey); });
-          const currentRoundKey = roundOrder.find(rk => knockoutMatches.filter((m: any) => m.roundKey === rk).some((m: any) => m.status !== 'COMPLETED')) || roundOrder[0];
-          const currentRoundMatches = knockoutMatches.filter((m: any) => m.roundKey === currentRoundKey);
-          const roundLabel = currentRoundKey ? (koRoundLabels[currentRoundKey] || currentRoundKey) : '';
-
-          if (currentRoundMatches.length === 0) {
-            return (
-              <div className="text-center py-6">
-                <p className="text-sm text-muted-foreground">No matches found. Start the tournament to generate boards.</p>
-              </div>
-            );
-          }
-
-          const configuredBoards: number = (tournament.settings as any)?.numBoards || currentRoundMatches.length;
-
-          return (
-            <div className="space-y-4">
-              <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wider">
-                Current Round: {roundLabel}
-              </p>
-              {Array.from({ length: configuredBoards }, (_, i) => i + 1).map((boardNumber: number) => {
-                // Per-round modular: board N owns matches at positions N-1, N-1+numBoards, …
-                const boardRoundMatches = currentRoundMatches.filter((_m: any, i: number) => (i % configuredBoards) + 1 === boardNumber);
-                const match = boardRoundMatches.find((m: any) => m.status === 'IN_PROGRESS')
-                  || boardRoundMatches.find((m: any) => m.playerAId && m.playerBId)
-                  || boardRoundMatches[0]
-                  || null;
-                const session = boardSessions.find((s: any) => s.boardNumber === boardNumber);
-                const isPaired = session?.pairedAt != null;
-                const pairUrl = session ? `${window.location.origin}/pair?token=${session.pairingToken}` : null;
-                const playerAName = match?.playerA?.name || 'TBD';
-                const playerBName = match?.playerB?.name || 'TBD';
-                const overlayUrl = match ? `${window.location.origin}/overlay/${match.id}` : null;
-
-                return (
-                  <div key={boardNumber} className="border rounded-xl p-4 space-y-3" data-testid={`device-board-${boardNumber}`}>
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <h3 className="font-bold text-sm">Board {boardNumber}</h3>
-                        <p className="text-xs text-muted-foreground">{playerAName} vs {playerBName}</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {isPaired && boardStatuses[boardNumber] && (
-                          <Badge variant="outline" className="text-xs text-green-600 border-green-300 gap-1">
-                            <Wifi className="w-3 h-3" /> Online
-                          </Badge>
-                        )}
-                        {isPaired && !boardStatuses[boardNumber] && (
-                          <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 gap-1">
-                            <WifiOff className="w-3 h-3" /> Paired
-                          </Badge>
-                        )}
-                        <Badge variant="outline" className="text-xs">
-                          <Target className="w-3 h-3 mr-1" />
-                          Board {boardNumber}
-                        </Badge>
-                      </div>
-                    </div>
-
-                    {session && pairUrl ? (
-                      <div className="space-y-3">
-                        <div className="flex justify-center bg-white rounded-lg p-4">
-                          <QRCodeSVG value={pairUrl} size={160} level="M" />
-                        </div>
-                        <p className="text-xs text-center text-muted-foreground">
-                          {isPaired ? "Tablet is paired. Scan again to re-pair a new device." : "Scan this QR code on the scorer tablet to pair it."}
-                        </p>
-                        <div className="flex gap-2">
-                          <Input readOnly value={pairUrl} className="text-xs h-8" data-testid={`input-pair-url-${boardNumber}`} />
-                          <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                            onClick={() => { navigator.clipboard.writeText(pairUrl); toast({ title: `Pairing link copied!` }); }}
-                            data-testid={`button-copy-pair-${boardNumber}`}
-                          >
-                            <Copy className="w-3 h-3" />
-                          </Button>
-                          <Button size="icon" variant="outline" className="h-8 w-8 shrink-0 text-destructive"
-                            onClick={() => deleteSession.mutate(session.id)}
-                            data-testid={`button-delete-session-${boardNumber}`}
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <Button className="w-full" variant="outline"
-                        onClick={() => createSession.mutate(boardNumber)}
-                        disabled={createSession.isPending}
-                        data-testid={`button-create-scorer-${boardNumber}`}
-                      >
-                        {createSession.isPending ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <QrCode className="w-4 h-4 mr-2" />}
-                        Create Scorer Tablet for Board {boardNumber}
-                      </Button>
-                    )}
-
-                    {overlayUrl && (
-                      <div className="pt-2 border-t">
-                        <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                          <Radio className="w-3 h-3" /> OBS Overlay
-                        </p>
-                        <div className="flex gap-2">
-                          <Input readOnly value={overlayUrl} className="text-xs h-8" data-testid={`input-overlay-url-${boardNumber}`} />
-                          <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                            onClick={() => { navigator.clipboard.writeText(overlayUrl); toast({ title: "OBS URL copied!", description: "Paste this into OBS as a Browser Source." }); }}
-                            data-testid={`button-copy-overlay-${boardNumber}`}
-                          >
-                            <Copy className="w-3 h-3" />
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                    <div className="pt-2 border-t">
-                      <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                        <Monitor className="w-3 h-3" /> Post Match Card
-                      </p>
-                      <div className="flex gap-2">
-                        <Input readOnly value={`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`} className="text-xs h-8" data-testid={`input-post-match-url-${boardNumber}`} />
-                        <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                          onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`); toast({ title: "Post Match URL copied!", description: "Paste into OBS as a Browser Source." }); }}
-                          data-testid={`button-copy-post-match-${boardNumber}`}
-                        >
-                          <Copy className="w-3 h-3" />
-                        </Button>
-                        <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                          onClick={() => setOverlaySettingsBoard(boardNumber)}
-                          data-testid={`button-post-match-settings-${boardNumber}`}
-                        >
-                          <Settings className="w-3 h-3" />
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+        {removedBoardSessions.length > 0 && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-3 space-y-2" data-testid="alert-removed-board-sessions">
+            <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
+              {removedBoardSessions.length} paired session{removedBoardSessions.length === 1 ? "" : "s"} belong to board numbers above your current {boardCount}-board configuration and will not receive matches:
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {removedBoardSessions.map((s: any) => (
+                <div key={s.id} className="flex items-center gap-1.5 text-xs bg-background/80 border rounded px-2 py-1">
+                  <span>Board {s.boardNumber}</span>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-5 w-5 text-destructive"
+                    onClick={() => deleteSession.mutate(s.id)}
+                    data-testid={`button-delete-removed-session-${s.boardNumber}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </Button>
+                </div>
+              ))}
             </div>
-          );
-        })() : (() => {
-          const tSettings = (tournament.settings as any) || {};
-          const isBoardRotation = tSettings.groupScheduleMode === 'board_rotation';
-          const numBoardsForRotation: number = tSettings.numberOfBoards || Math.floor(sortedGroups.length / 2);
-          const boardCount = isBoardRotation ? numBoardsForRotation : sortedGroups.length;
-          const boardNumbers = Array.from({ length: boardCount }, (_, i) => i + 1);
-          return (
-          <div className="space-y-4">
-            {boardNumbers.map((boardNumber: number) => {
-              const session = boardSessions.find((s: any) => s.boardNumber === boardNumber);
-              const isPaired = session?.pairedAt != null;
-              const pairUrl = session ? `${window.location.origin}/pair?token=${session.pairingToken}` : null;
-              const spectatorUrl = tournament.shareEnabled && tournament.shareToken
-                ? `${window.location.origin}/public/t/${tournament.shareToken}/board/${boardNumber}`
-                : null;
+          </div>
+        )}
 
-              let boardSubtitle: string;
-              let overlayMatch: any;
-              if (isBoardRotation) {
-                const groupA = sortedGroups[(boardNumber - 1) * 2];
-                const groupB = sortedGroups[(boardNumber - 1) * 2 + 1];
-                boardSubtitle = [groupA?.name, groupB?.name].filter(Boolean).join(' & ');
-                const boardGroupMatches = matches.filter((m: any) => m.boardNumber === boardNumber && m.groupId);
-                const knockoutMatchesOnBoard = matches.filter((m: any) => !m.groupId && m.boardNumber === boardNumber);
-                overlayMatch =
-                  boardGroupMatches.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  boardGroupMatches.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  null;
+        <div className="space-y-4">
+          {boardNumbers.map((boardNumber: number) => {
+            const session = boardSessions.find((s: any) => s.boardNumber === boardNumber);
+            const isPaired = session?.pairedAt != null;
+            const pairUrl = session ? `${window.location.origin}/pair?token=${session.pairingToken}` : null;
+            const spectatorUrl = tournament.shareEnabled && tournament.shareToken
+              ? `${window.location.origin}/public/t/${tournament.shareToken}/board/${boardNumber}`
+              : null;
+
+            let boardSubtitle = '';
+            if (isPreStart) {
+              if (tournament.type === 'MULTI_STAGE' || tournament.type === 'ROUND_ROBIN') {
+                if (isBoardRotation) {
+                  const letterA = String.fromCharCode(65 + (boardNumber - 1) * 2);
+                  const letterB = String.fromCharCode(65 + (boardNumber - 1) * 2 + 1);
+                  boardSubtitle = `Groups ${letterA} & ${letterB} · Pre-start setup`;
+                } else {
+                  const letter = String.fromCharCode(65 + (boardNumber - 1));
+                  boardSubtitle = `Group ${letter} · Pre-start setup`;
+                }
               } else {
-                const group = sortedGroups[boardNumber - 1];
-                boardSubtitle = group?.name || '';
-                const groupMatches = matches.filter((m: any) => m.groupId === group?.id);
-                const knockoutMatchesOnBoard = matches.filter((m: any) => !m.groupId && m.boardNumber === boardNumber);
-                overlayMatch =
-                  groupMatches.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  groupMatches.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  null;
+                boardSubtitle = 'Pre-start setup';
               }
-              const overlayUrl = overlayMatch ? `${window.location.origin}/overlay/${overlayMatch.id}` : null;
+            } else if (sortedGroups.length === 0) {
+              const knockoutMatches = [...matches].filter((m: any) => !m.groupId).sort((a: any, b: any) => a.order - b.order);
+              const roundOrder: string[] = [];
+              knockoutMatches.forEach((m: any) => { if (!roundOrder.includes(m.roundKey)) roundOrder.push(m.roundKey); });
+              const currentRoundKey = roundOrder.find(rk => knockoutMatches.filter((m: any) => m.roundKey === rk).some((m: any) => m.status !== 'COMPLETED')) || roundOrder[0];
+              const currentRoundMatches = knockoutMatches.filter((m: any) => m.roundKey === currentRoundKey);
+              const boardRoundMatches = currentRoundMatches.filter((_m: any, i: number) => (i % boardCount) + 1 === boardNumber);
+              const match = boardRoundMatches.find((m: any) => m.status === 'IN_PROGRESS')
+                || boardRoundMatches.find((m: any) => m.playerAId && m.playerBId)
+                || boardRoundMatches[0]
+                || null;
+              boardSubtitle = match ? `${match.playerA?.name || 'TBD'} vs ${match.playerB?.name || 'TBD'}` : `Board ${boardNumber}`;
+            } else if (isBoardRotation) {
+              const groupA = sortedGroups[(boardNumber - 1) * 2];
+              const groupB = sortedGroups[(boardNumber - 1) * 2 + 1];
+              boardSubtitle = [groupA?.name, groupB?.name].filter(Boolean).join(' & ');
+            } else {
+              const group = sortedGroups[boardNumber - 1];
+              boardSubtitle = group?.name || '';
+            }
 
-              return (
-                <div key={boardNumber} className="border rounded-xl p-4 space-y-3" data-testid={`device-board-${boardNumber}`}>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h3 className="font-bold text-sm">Board {boardNumber}</h3>
-                      <p className="text-xs text-muted-foreground">{boardSubtitle}</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {isPaired && boardStatuses[boardNumber] && (
-                        <Badge variant="outline" className="text-xs text-green-600 border-green-300 gap-1">
-                          <Wifi className="w-3 h-3" /> Online
-                        </Badge>
-                      )}
-                      {isPaired && !boardStatuses[boardNumber] && (
-                        <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 gap-1">
-                          <WifiOff className="w-3 h-3" /> Paired
-                        </Badge>
-                      )}
-                      <Badge variant="outline" className="text-xs">
-                        <Target className="w-3 h-3 mr-1" />
-                        Board {boardNumber}
+            // Board-stable OBS Live Overlay URL: works immediately before start and automatically tracks live matches on this board.
+            const overlayUrl = `${window.location.origin}/overlay/board/${tournament.id}/${boardNumber}`;
+
+            return (
+              <div key={boardNumber} className="border rounded-xl p-4 space-y-3" data-testid={`device-board-${boardNumber}`}>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="font-bold text-sm">Board {boardNumber}</h3>
+                    <p className="text-xs text-muted-foreground">{boardSubtitle}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {isPaired && boardStatuses[boardNumber] && (
+                      <Badge variant="outline" className="text-xs text-green-600 border-green-300 gap-1">
+                        <Wifi className="w-3 h-3" /> Online
                       </Badge>
-                    </div>
-                  </div>
-
-                  {session && pairUrl ? (
-                    <div className="space-y-3">
-                      <div className="flex justify-center bg-white rounded-lg p-4">
-                        <QRCodeSVG value={pairUrl} size={160} level="M" />
-                      </div>
-                      <p className="text-xs text-center text-muted-foreground">
-                        {isPaired ? "Tablet is paired. Scan again to re-pair a new device." : "Scan this QR code on the scorer tablet to pair it."}
-                      </p>
-                      <div className="flex gap-2">
-                        <Input readOnly value={pairUrl} className="text-xs h-8" data-testid={`input-pair-url-${boardNumber}`} />
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          className="h-8 w-8 shrink-0"
-                          onClick={() => {
-                            navigator.clipboard.writeText(pairUrl);
-                            toast({ title: `Pairing link copied!` });
-                          }}
-                          data-testid={`button-copy-pair-${boardNumber}`}
-                        >
-                          <Copy className="w-3 h-3" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          className="h-8 w-8 shrink-0 text-destructive"
-                          onClick={() => deleteSession.mutate(session.id)}
-                          data-testid={`button-delete-session-${boardNumber}`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </Button>
-                      </div>
-
-                      {spectatorUrl && (
-                        <div className="pt-2 border-t">
-                          <p className="text-xs text-muted-foreground mb-1">Spectator view (read-only):</p>
-                          <div className="flex gap-2">
-                            <Input readOnly value={spectatorUrl} className="text-xs h-8" data-testid={`input-spectator-url-${boardNumber}`} />
-                            <Button
-                              size="icon"
-                              variant="outline"
-                              className="h-8 w-8 shrink-0"
-                              onClick={() => {
-                                navigator.clipboard.writeText(spectatorUrl);
-                                toast({ title: `Spectator link copied!` });
-                              }}
-                              data-testid={`button-copy-spectator-${boardNumber}`}
-                            >
-                              <Copy className="w-3 h-3" />
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-
-                    </div>
-                  ) : (
-                    <Button
-                      className="w-full"
-                      variant="outline"
-                      onClick={() => createSession.mutate(boardNumber)}
-                      disabled={createSession.isPending}
-                      data-testid={`button-create-scorer-${boardNumber}`}
-                    >
-                      {createSession.isPending ? (
-                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                      ) : (
-                        <QrCode className="w-4 h-4 mr-2" />
-                      )}
-                      Create Scorer Tablet for Board {boardNumber}
-                    </Button>
-                  )}
-
-                  <div className="pt-2 border-t">
-                    <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                      <Radio className="w-3 h-3" /> OBS Overlay
-                    </p>
-                    {overlayUrl ? (
-                      <div className="flex gap-2">
-                        <Input readOnly value={overlayUrl} className="text-xs h-8" data-testid={`input-overlay-url-${boardNumber}`} />
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          className="h-8 w-8 shrink-0"
-                          onClick={() => {
-                            navigator.clipboard.writeText(overlayUrl);
-                            toast({ title: "OBS URL copied!", description: "Paste this into OBS as a Browser Source." });
-                          }}
-                          data-testid={`button-copy-overlay-${boardNumber}`}
-                        >
-                          <Copy className="w-3 h-3" />
-                        </Button>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground/60 italic">No active match on this board yet</p>
                     )}
+                    {isPaired && !boardStatuses[boardNumber] && (
+                      <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 gap-1">
+                        <WifiOff className="w-3 h-3" /> Paired
+                      </Badge>
+                    )}
+                    <Badge variant="outline" className="text-xs">
+                      <Target className="w-3 h-3 mr-1" />
+                      Board {boardNumber}
+                    </Badge>
                   </div>
-                  <div className="pt-2 border-t">
-                    <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                      <Monitor className="w-3 h-3" /> Post Match Card
+                </div>
+
+                {session && pairUrl ? (
+                  <div className="space-y-3">
+                    <div className="flex justify-center bg-white rounded-lg p-4">
+                      <QRCodeSVG value={pairUrl} size={160} level="M" />
+                    </div>
+                    <p className="text-xs text-center text-muted-foreground">
+                      {isPaired ? "Tablet is paired. Scan again to re-pair a new device." : "Scan this QR code on the scorer tablet to pair it."}
                     </p>
                     <div className="flex gap-2">
-                      <Input readOnly value={`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`} className="text-xs h-8" data-testid={`input-post-match-url-${boardNumber}`} />
-                      <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                        onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`); toast({ title: "Post Match URL copied!", description: "Paste into OBS as a Browser Source." }); }}
-                        data-testid={`button-copy-post-match-${boardNumber}`}
+                      <Input readOnly value={pairUrl} className="text-xs h-8" data-testid={`input-pair-url-${boardNumber}`} />
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        className="h-8 w-8 shrink-0"
+                        onClick={() => {
+                          navigator.clipboard.writeText(pairUrl);
+                          toast({ title: `Pairing link copied!` });
+                        }}
+                        data-testid={`button-copy-pair-${boardNumber}`}
                       >
                         <Copy className="w-3 h-3" />
                       </Button>
-                      <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                        onClick={() => setOverlaySettingsBoard(boardNumber)}
-                        data-testid={`button-post-match-settings-${boardNumber}`}
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        className="h-8 w-8 shrink-0 text-destructive"
+                        onClick={() => deleteSession.mutate(session.id)}
+                        data-testid={`button-delete-session-${boardNumber}`}
                       >
-                        <Settings className="w-3 h-3" />
+                        <Trash2 className="w-3 h-3" />
                       </Button>
                     </div>
                   </div>
+                ) : (
+                  <Button
+                    className="w-full"
+                    variant="outline"
+                    onClick={() => createSession.mutate(boardNumber)}
+                    disabled={createSession.isPending}
+                    data-testid={`button-create-scorer-${boardNumber}`}
+                  >
+                    {createSession.isPending ? (
+                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    ) : (
+                      <QrCode className="w-4 h-4 mr-2" />
+                    )}
+                    Create Scorer Tablet for Board {boardNumber}
+                  </Button>
+                )}
+
+                {spectatorUrl && (
+                  <div className="pt-2 border-t">
+                    <p className="text-xs text-muted-foreground mb-1">Spectator view (read-only):</p>
+                    <div className="flex gap-2">
+                      <Input readOnly value={spectatorUrl} className="text-xs h-8" data-testid={`input-spectator-url-${boardNumber}`} />
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        className="h-8 w-8 shrink-0"
+                        onClick={() => {
+                          navigator.clipboard.writeText(spectatorUrl);
+                          toast({ title: `Spectator link copied!` });
+                        }}
+                        data-testid={`button-copy-spectator-${boardNumber}`}
+                      >
+                        <Copy className="w-3 h-3" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t">
+                  <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
+                    <Radio className="w-3 h-3" /> OBS Overlay
+                  </p>
+                  <div className="flex gap-2">
+                    <Input readOnly value={overlayUrl} className="text-xs h-8" data-testid={`input-overlay-url-${boardNumber}`} />
+                    <Button
+                      size="icon"
+                      variant="outline"
+                      className="h-8 w-8 shrink-0"
+                      onClick={() => {
+                        navigator.clipboard.writeText(overlayUrl);
+                        toast({ title: "OBS URL copied!", description: "Paste this into OBS as a Browser Source." });
+                      }}
+                      data-testid={`button-copy-overlay-${boardNumber}`}
+                    >
+                      <Copy className="w-3 h-3" />
+                    </Button>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        );
-        })()
-        }
+                <div className="pt-2 border-t">
+                  <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
+                    <Monitor className="w-3 h-3" /> Post Match Card
+                  </p>
+                  <div className="flex gap-2">
+                    <Input readOnly value={`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`} className="text-xs h-8" data-testid={`input-post-match-url-${boardNumber}`} />
+                    <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
+                      onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`); toast({ title: "Post Match URL copied!", description: "Paste into OBS as a Browser Source." }); }}
+                      data-testid={`button-copy-post-match-${boardNumber}`}
+                    >
+                      <Copy className="w-3 h-3" />
+                    </Button>
+                    <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
+                      onClick={() => setOverlaySettingsBoard(boardNumber)}
+                      data-testid={`button-post-match-settings-${boardNumber}`}
+                    >
+                      <Settings className="w-3 h-3" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </DialogContent>
     </Dialog>
     <PostMatchOverlaySettings

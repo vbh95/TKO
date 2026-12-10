@@ -23,9 +23,10 @@ export type StandingEntry = PlayerLike & {
 };
 
 function avgDartsPerLegWon(entry: PlayerLike, overallLegsFor: number): number {
-  if (overallLegsFor <= 0) return Infinity;
+  const denominator = entry.recordedWinningLegs != null ? entry.recordedWinningLegs : overallLegsFor;
+  if (denominator <= 0) return Infinity;
   if (entry.winningLegDarts == null) return Infinity;
-  return entry.winningLegDarts / overallLegsFor;
+  return entry.winningLegDarts / denominator;
 }
 
 function computeStats<P extends PlayerLike>(
@@ -36,7 +37,8 @@ function computeStats<P extends PlayerLike>(
 ): StandingEntry[] {
   return playerList.map(player => {
     const playerMatches = completedMatches.filter(m =>
-      (m.playerAId === player.id || m.playerBId === player.id)
+      (m.playerAId === player.id || m.playerBId === player.id) &&
+      !(m.winnerId === null && (m.scoreA || 0) === 0 && (m.scoreB || 0) === 0)
     );
     let played = 0, won = 0, lost = 0, legsFor = 0, legsAgainst = 0;
     playerMatches.forEach(m => {
@@ -135,7 +137,10 @@ export function calcStandings<P extends PlayerLike>(
   ptsLoss: number,
 ): StandingEntry[] {
   const completedMatches = matchList.filter(m => m.status === 'COMPLETED');
-  const stats = computeStats(playerList, completedMatches, ptsWin, ptsLoss);
+  const realPlayers = playerList.filter(p => !p.isBye);
+  const byePlayers = playerList.filter(p => Boolean(p.isBye));
+
+  const stats = computeStats(realPlayers, completedMatches, ptsWin, ptsLoss);
 
   stats.sort((a, b) => {
     if (b.pts !== a.pts) return b.pts - a.pts;
@@ -171,5 +176,8 @@ export function calcStandings<P extends PlayerLike>(
     i = j;
   }
 
-  return stats;
+  const byeStats = computeStats(byePlayers, completedMatches, ptsWin, ptsLoss)
+    .sort((a, b) => a.id - b.id);
+
+  return [...stats, ...byeStats];
 }

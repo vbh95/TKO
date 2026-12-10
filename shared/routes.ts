@@ -110,8 +110,8 @@ export const api = {
       input: z.object({
         name: z.string(),
         type: z.string(),
-        playerNames: z.array(z.string()),
-        randomize: z.boolean(),
+        playerNames: z.array(z.string()).default([]),
+        randomize: z.boolean().default(true),
         settings: z.any(),
         leagueId: z.number().nullable().optional(),
         isLegacy: z.boolean().optional(),

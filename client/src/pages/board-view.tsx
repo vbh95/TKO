@@ -16,6 +16,8 @@ import {
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
+import { selectBoardPendingQueue } from "@shared/board-queue";
 
 interface LiveScoring {
   matchId: number;
@@ -171,8 +173,16 @@ export default function BoardView() {
     return 0;
   });
 
+  const isBoardRotation = (tournament.settings as any)?.groupScheduleMode === "board_rotation" &&
+    Number.isInteger((tournament.settings as any)?.numberOfBoards) &&
+    ((tournament.settings as any)?.numberOfBoards || 0) > 0;
   const currentMatch = matches.find(m => m.status === 'IN_PROGRESS');
-  const nextPending = matches.find(m => m.status === 'PENDING');
+  const { nextUpMatch: nextPending } = selectBoardPendingQueue(matches, {
+    boardNumber: boardNum,
+    naturalGroupId: group?.id ?? null,
+    isBoardRotation,
+    knockoutUnlocked: (data as any).groupStageProgress?.isComplete ?? true,
+  });
   const currentMatchIsBronze = currentMatch?.roundKey === 'BRONZE';
   const nextPendingIsBronze = nextPending?.roundKey === 'BRONZE';
 
@@ -212,14 +222,27 @@ export default function BoardView() {
       </div>
 
       <div className="container max-w-3xl mx-auto px-4 pb-12 space-y-6">
+        {tournament.status === 'NOT_STARTED' && (
+          <Card className="border-2 border-primary/30 border-dashed" data-testid="card-board-prestart">
+            <CardContent className="py-12 text-center space-y-2">
+              <h2 className="text-xl font-bold">Waiting for tournament to start</h2>
+              <p className="text-muted-foreground text-sm">
+                Matches for Board {boardNum} will appear automatically once the tournament starts.
+              </p>
+            </CardContent>
+          </Card>
+        )}
+
         {currentMatch && (
-          <Card className={currentMatchIsBronze ? "border-2 border-orange-800 shadow-xl overflow-hidden" : currentMatch.roundKey?.startsWith('TP_') ? "border-2 border-amber-500 shadow-xl overflow-hidden" : "border-2 border-primary shadow-xl overflow-hidden"} data-testid="card-current-match">
-            <CardHeader className={currentMatchIsBronze ? "bg-orange-700/10 border-b pb-3" : currentMatch.roundKey?.startsWith('TP_') ? "bg-amber-500/10 border-b pb-3" : "bg-primary/10 border-b pb-3"}>
+          <Card className={currentMatchIsBronze ? "border-2 border-orange-800 shadow-xl overflow-hidden" : isConsolationRound(currentMatch.roundKey) ? "border-2 border-amber-500 shadow-xl overflow-hidden" : "border-2 border-primary shadow-xl overflow-hidden"} data-testid="card-current-match">
+            <CardHeader className={currentMatchIsBronze ? "bg-orange-700/10 border-b pb-3" : isConsolationRound(currentMatch.roundKey) ? "bg-amber-500/10 border-b pb-3" : "bg-primary/10 border-b pb-3"}>
               <CardTitle className="text-lg flex items-center gap-2">
                 <span className="w-3 h-3 bg-green-500 rounded-full animate-pulse" />
                 Now Playing
-                {currentMatch.roundKey?.startsWith('TP_') && (
-                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                {isConsolationRound(currentMatch.roundKey) && (
+                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">
+                    {isThirdFourthPlaceRound(currentMatch.roundKey) ? "3rd & 4th Place" : "3rd Place"}
+                  </Badge>
                 )}
                 {currentMatchIsBronze && (
                   <Badge className="text-xs bg-orange-800 text-white border-orange-900">Bronze Medal Match</Badge>
@@ -332,12 +355,14 @@ export default function BoardView() {
         )}
 
         {!currentMatch && nextPending && (
-          <Card className={nextPendingIsBronze ? "border border-dashed border-orange-700/70" : nextPending.roundKey?.startsWith('TP_') ? "border border-dashed border-amber-400/70" : "border border-dashed border-primary/50"} data-testid="card-next-match">
+          <Card className={nextPendingIsBronze ? "border border-dashed border-orange-700/70" : isConsolationRound(nextPending.roundKey) ? "border border-dashed border-amber-400/70" : "border border-dashed border-primary/50"} data-testid="card-next-match">
             <CardHeader className="pb-3">
               <CardTitle className="text-lg text-muted-foreground flex items-center gap-2">
                 Up Next
-                {nextPending.roundKey?.startsWith('TP_') && (
-                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">3rd Place</Badge>
+                {isConsolationRound(nextPending.roundKey) && (
+                  <Badge className="text-xs bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700">
+                    {isThirdFourthPlaceRound(nextPending.roundKey) ? "3rd & 4th Place" : "3rd Place"}
+                  </Badge>
                 )}
                 {nextPendingIsBronze && (
                   <Badge className="text-xs bg-orange-800 text-white border-orange-900">Bronze Medal Match</Badge>
@@ -358,44 +383,46 @@ export default function BoardView() {
           </Card>
         )}
 
-        <Card className="border-t-4 border-t-primary shadow-xl" data-testid="card-standings">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Trophy className="w-5 h-5 text-yellow-500" />
-              {group.name} Standings
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-[50px]">#</TableHead>
-                  <TableHead>Player</TableHead>
-                  <TableHead className="text-center">P</TableHead>
-                  <TableHead className="text-center">W</TableHead>
-                  <TableHead className="text-center">L</TableHead>
-                  <TableHead className="text-center">Diff</TableHead>
-                  <TableHead className="text-right font-bold">Pts</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {standings.map((player, idx) => (
-                  <TableRow key={player.id} className={idx === 0 ? "bg-yellow-50 dark:bg-yellow-900/10" : ""} data-testid={`row-standing-${player.id}`}>
-                    <TableCell className="font-medium text-muted-foreground">{idx + 1}</TableCell>
-                    <TableCell className="font-bold">{player.name}</TableCell>
-                    <TableCell className="text-center">{player.played}</TableCell>
-                    <TableCell className="text-center text-green-600">{player.won}</TableCell>
-                    <TableCell className="text-center text-red-500">{player.lost}</TableCell>
-                    <TableCell className="text-center font-mono">
-                      {player.diff > 0 ? `+${player.diff}` : player.diff}
-                    </TableCell>
-                    <TableCell className="text-right font-bold text-primary text-lg">{player.pts}</TableCell>
+        {tournament.status !== 'NOT_STARTED' && (
+          <Card className="border-t-4 border-t-primary shadow-xl" data-testid="card-standings">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Trophy className="w-5 h-5 text-yellow-500" />
+                {group.name} Standings
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-[50px]">#</TableHead>
+                    <TableHead>Player</TableHead>
+                    <TableHead className="text-center">P</TableHead>
+                    <TableHead className="text-center">W</TableHead>
+                    <TableHead className="text-center">L</TableHead>
+                    <TableHead className="text-center">Diff</TableHead>
+                    <TableHead className="text-right font-bold">Pts</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
+                </TableHeader>
+                <TableBody>
+                  {standings.map((player, idx) => (
+                    <TableRow key={player.id} className={idx === 0 ? "bg-yellow-50 dark:bg-yellow-900/10" : ""} data-testid={`row-standing-${player.id}`}>
+                      <TableCell className="font-medium text-muted-foreground">{idx + 1}</TableCell>
+                      <TableCell className="font-bold">{player.name}</TableCell>
+                      <TableCell className="text-center">{player.played}</TableCell>
+                      <TableCell className="text-center text-green-600">{player.won}</TableCell>
+                      <TableCell className="text-center text-red-500">{player.lost}</TableCell>
+                      <TableCell className="text-center font-mono">
+                        {player.diff > 0 ? `+${player.diff}` : player.diff}
+                      </TableCell>
+                      <TableCell className="text-right font-bold text-primary text-lg">{player.pts}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        )}
 
         {completedMatches.length > 0 && (
           <Card data-testid="card-completed-matches">

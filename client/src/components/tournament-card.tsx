@@ -2,7 +2,8 @@ import { useState, useEffect } from "react";
 import { Link } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { Trophy, Calendar, Users, ArrowRight, Trash2, Settings, Loader2, AlertTriangle, Medal, UserCheck, UserPlus, X } from "lucide-react";
+import { Trophy, Calendar, Users, ArrowRight, Trash2, Settings, Loader2, AlertTriangle, Medal, UserCheck, UserPlus, X, Copy } from "lucide-react";
+import { PreStartConfigEditor } from "@/components/tournament-config-editor";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -181,11 +182,22 @@ export function TournamentCard({ tournament }: { tournament: Tournament & { isCo
           )}
         </div>
 
-        <div className="pt-2">
+        <div className="pt-2 space-y-2">
           <Link href={`/tournaments/${tournament.id}`}>
             <Button className="w-full justify-between group-hover:bg-primary group-hover:text-primary-foreground transition-all duration-300" data-testid={`button-view-tournament-${tournament.id}`}>
               View Tournament
               <ArrowRight className="w-4 h-4 ml-2 group-hover:translate-x-1 transition-transform" />
+            </Button>
+          </Link>
+          <Link href={`/create?from=${tournament.id}`} className="block">
+            <Button
+              variant="outline"
+              size="sm"
+              className="w-full justify-center gap-1.5 text-xs"
+              data-testid={`button-copy-format-${tournament.id}`}
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Create Using Format / Settings
             </Button>
           </Link>
         </div>
@@ -213,6 +225,17 @@ function TournamentSettingsDialog({ tournament, open, onOpenChange }: { tourname
     queryKey: ['/api/leagues'],
     enabled: open,
   });
+
+  const { data: detailData } = useQuery<{ players: any[]; hasBegun?: boolean }>({
+    queryKey: ['/api/tournaments/:id', tournament.id],
+    queryFn: async () => {
+      const res = await fetch(`/api/tournaments/${tournament.id}`);
+      if (!res.ok) return { players: [], hasBegun: true };
+      return res.json();
+    },
+    enabled: open && isOwner,
+  });
+  const canEditPreStartConfig = isOwner && detailData !== undefined && detailData.hasBegun === false;
 
   const { data: collaborators = [] } = useQuery<Array<{ id: number; userId: number; name: string; email: string }>>({
     queryKey: ['/api/tournaments/:id/collaborators', tournament.id],
@@ -530,7 +553,19 @@ function TournamentSettingsDialog({ tournament, open, onOpenChange }: { tourname
             </>
           )}
 
-          {isOwner && (
+          {isOwner && canEditPreStartConfig && (
+            <>
+              <Separator />
+              <PreStartConfigEditor
+                tournament={tournament}
+                playerCount={detailData?.players?.length ?? 0}
+                hasBegun={false}
+                onSaved={() => onOpenChange(false)}
+              />
+            </>
+          )}
+
+          {isOwner && !canEditPreStartConfig && (
             <>
               <Separator />
 

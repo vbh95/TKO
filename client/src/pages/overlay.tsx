@@ -197,7 +197,12 @@ function WinnerPanel({
 }
 
 export default function OverlayPage() {
-  const { matchId } = useParams<{ matchId: string }>();
+  const { matchId, tournamentId, boardNumber } = useParams<{
+    matchId?: string;
+    tournamentId?: string;
+    boardNumber?: string;
+  }>();
+  const isBoardMode = Boolean(tournamentId && boardNumber);
   const [data, setData] = useState<LiveOverlayData | null>(null);
   const [nextData, setNextData] = useState<LiveOverlayData | null>(null);
   const [error, setError] = useState(false);
@@ -213,12 +218,18 @@ export default function OverlayPage() {
   const [pollMatchId, setPollMatchId] = useState<number | null>(null);
   const prevPollMatchIdRef = useRef<number | null>(null);
 
-  // Primary poll — the original match
+  // Primary poll — either board-stable endpoint (works pre-start & across all matches on that board)
+  // or legacy matchId endpoint.
   useEffect(() => {
-    if (!matchId) return;
+    const endpoint = isBoardMode
+      ? `/api/tournaments/${tournamentId}/boards/${boardNumber}/live`
+      : matchId
+        ? `/api/matches/${matchId}/live`
+        : null;
+    if (!endpoint) return;
     const fetchData = async () => {
       try {
-        const res = await fetch(`/api/matches/${matchId}/live`);
+        const res = await fetch(endpoint);
         if (!res.ok) { setError(true); return; }
         setData(await res.json());
         setError(false);
@@ -227,7 +238,7 @@ export default function OverlayPage() {
     fetchData();
     const interval = setInterval(fetchData, 1000);
     return () => clearInterval(interval);
-  }, [matchId]);
+  }, [isBoardMode, tournamentId, boardNumber, matchId]);
 
   const nextMatchId = data?.nextMatchId ?? null;
 

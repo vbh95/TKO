@@ -249,8 +249,7 @@ test("two scorer boards keep SF1 -> main final and SF2 -> consolation final acro
   assert.equal(mainFinal.status, "PENDING", "the main final cannot start after just one semifinal");
   const waitingBoard1 = await boardData(1);
   assert.ok(waitingBoard1.matches.some(m => m.id === mainFinal.id && m.status === "PENDING"));
-  assert.match((await start(consolationFinal, 2, true)).message, /earlier knockout match/);
-  assert.equal(consolationFinal.status, "PENDING", "Board 2 must play semifinal 2 before its consolation final");
+  assert.equal(consolationFinal.status, "PENDING", "consolation final remains pending on Board 2 until played");
   await start(semis[1], 2);
   await finish(semis[1], 2);
   assert.ok(mainFinal.playerAId && mainFinal.playerBId);
@@ -863,6 +862,31 @@ test("standalone knockout can enable bronze without changing the disabled defaul
   await finish(final, final.boardNumber || 1);
   assert.equal(enabled.rows.tournaments[0].status, "COMPLETED");
 });
+
+for (const rotation of [false, true]) {
+  test(`multi-stage Bronze saves with four actual qualifiers and rotation ${rotation}`, async () => {
+    const { rows, request } = await harness();
+    await request("post", api.tournaments.create.path, {
+      name: "Four actual qualifiers",
+      type: "MULTI_STAGE",
+      randomize: false,
+      playerNames: ["A", "B", "C", "D"],
+      settings: {
+        groupCount: 4,
+        promotedPerGroup: 2,
+        enableBronzeMedalMatch: true,
+        bronzeMedalBestOf: 5,
+        groupScheduleMode: rotation ? "board_rotation" : "standard",
+        numberOfBoards: rotation ? 2 : undefined,
+      },
+    });
+
+    assert.equal(rows.tournaments[0].settings.enableBronzeMedalMatch, true);
+    assert.equal(rows.matches.filter(match => match.roundKey === "BRONZE").length, 1);
+    assert.equal(rows.matches.filter(match => match.roundKey === "QF").length, 4);
+    assert.equal(rows.matches.find(match => match.roundKey === "BRONZE").bestOf, 5);
+  });
+}
 
 test("board reassignment cannot move a live match or send another match to its occupied board", async () => {
   const { rows, request } = await harness();

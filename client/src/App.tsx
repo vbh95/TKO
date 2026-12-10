@@ -55,6 +55,7 @@ function Router() {
   return (
     <Switch>
       {/* Public Routes */}
+      <Route path="/overlay/board/:tournamentId/:boardNumber" component={OverlayPage} />
       <Route path="/overlay/:matchId" component={OverlayPage} />
       <Route path="/post-match-overlay/:tournamentId/:boardNumber" component={PostMatchOverlay} />
       <Route path="/scorer/:tournamentId/:boardNumber" component={ScorerPage} />

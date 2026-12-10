@@ -1,4 +1,9 @@
 import type { Player, TournamentSettings } from "@shared/schema";
+import {
+  distributePlayersAndByesAcrossGroups,
+  getLegsToWin,
+  isByePlayer,
+} from "@shared/bye-utils";
 import { storage } from "./storage";
 import {
   getThirdPlaceBracketRounds,
@@ -6,6 +11,7 @@ import {
   usesThirdPlaceBoardSplit,
 } from "./third-place-bracket";
 import { BRONZE_MEDAL_ROUND_KEY } from "./bronze-medal-match";
+import { getThirdFourthPlaceBoardNumber, getThirdFourthPlaceRounds } from "@shared/third-fourth-place-bracket";
 
 function groupLabel(index: number): string {
   return `Group ${String.fromCharCode(65 + index)}`;
@@ -43,12 +49,13 @@ function assignScorersToMatches(
   scheduled: ScheduledMatch[],
   groupPlayers: Player[]
 ): (number | null)[] {
-  if (groupPlayers.length < 3) {
+  const realGroupPlayers = groupPlayers.filter(p => !isByePlayer(p));
+  if (realGroupPlayers.length < 3) {
     return new Array(scheduled.length).fill(null);
   }
 
   const scorerCounts = new Map<number, number>();
-  for (const p of groupPlayers) {
+  for (const p of realGroupPlayers) {
     scorerCounts.set(p.id, 0);
   }
 
@@ -58,24 +65,35 @@ function assignScorersToMatches(
 
   for (let i = 0; i < scheduled.length; i++) {
     const current = scheduled[i];
+    if (isByePlayer(current.playerA) || isByePlayer(current.playerB)) {
+      scorerIds[i] = null;
+      continue;
+    }
+
     const ineligible = new Set<number>();
     ineligible.add(current.playerA.id);
     ineligible.add(current.playerB.id);
 
-    const nextMatch = i + 1 < scheduled.length ? scheduled[i + 1] : null;
-    if (nextMatch) {
-      ineligible.add(nextMatch.playerA.id);
-      ineligible.add(nextMatch.playerB.id);
+    let nextRealMatch: ScheduledMatch | null = null;
+    for (let j = i + 1; j < scheduled.length; j++) {
+      if (!isByePlayer(scheduled[j].playerA) && !isByePlayer(scheduled[j].playerB)) {
+        nextRealMatch = scheduled[j];
+        break;
+      }
+    }
+    if (nextRealMatch) {
+      ineligible.add(nextRealMatch.playerA.id);
+      ineligible.add(nextRealMatch.playerB.id);
     }
 
     if (previousScorerId !== null) {
       ineligible.add(previousScorerId);
     }
 
-    let eligible = groupPlayers.filter(p => !ineligible.has(p.id));
+    let eligible = realGroupPlayers.filter(p => !ineligible.has(p.id));
 
     if (eligible.length === 0) {
-      eligible = groupPlayers.filter(
+      eligible = realGroupPlayers.filter(
         p => p.id !== current.playerA.id && p.id !== current.playerB.id
       );
     }
@@ -91,6 +109,78 @@ function assignScorersToMatches(
   }
 
   return scorerIds;
+}
+
+function buildGroupMatchPayload(
+  tournamentId: number,
+  groupId: number,
+  sm: ScheduledMatch,
+  bestOf: number,
+  order: number,
+  scorerId: number | null,
+  scorerName: string | null,
+) {
+  const aIsBye = isByePlayer(sm.playerA);
+  const bIsBye = isByePlayer(sm.playerB);
+
+  if (aIsBye && bIsBye) {
+    return {
+      tournamentId,
+      stage: "GROUP",
+      roundKey: `R${sm.round}`,
+      groupId,
+      playerAId: sm.playerA.id,
+      playerBId: sm.playerB.id,
+      scoreA: 0,
+      scoreB: 0,
+      bestOf,
+      status: "COMPLETED",
+      winnerId: null,
+      order,
+      boardNumber: null,
+      scorerId: null,
+      scorerName: null,
+    };
+  }
+
+  if (aIsBye || bIsBye) {
+    const legsToWin = getLegsToWin(bestOf);
+    const realPlayer = aIsBye ? sm.playerB : sm.playerA;
+    return {
+      tournamentId,
+      stage: "GROUP",
+      roundKey: `R${sm.round}`,
+      groupId,
+      playerAId: sm.playerA.id,
+      playerBId: sm.playerB.id,
+      scoreA: aIsBye ? 0 : legsToWin,
+      scoreB: bIsBye ? 0 : legsToWin,
+      bestOf,
+      status: "COMPLETED",
+      winnerId: realPlayer.id,
+      order,
+      boardNumber: null,
+      scorerId: null,
+      scorerName: null,
+    };
+  }
+
+  return {
+    tournamentId,
+    stage: "GROUP",
+    roundKey: `R${sm.round}`,
+    groupId,
+    playerAId: sm.playerA.id,
+    playerBId: sm.playerB.id,
+    scoreA: 0,
+    scoreB: 0,
+    bestOf,
+    status: "PENDING",
+    winnerId: null,
+    order,
+    scorerId,
+    scorerName,
+  };
 }
 
 function generateRoundRobinSchedule(players: Player[]): ScheduledMatch[] {
@@ -211,12 +301,9 @@ export async function generateRoundRobinMatches(
   const groupCount = settings.groupCount || 1;
   const bestOf = settings.groupBestOf || 3;
 
-  const playersPerGroup = Math.ceil(players.length / groupCount);
-  const groupArrays: Player[][] = [];
-
-  for (let g = 0; g < groupCount; g++) {
-    groupArrays.push(players.slice(g * playersPerGroup, (g + 1) * playersPerGroup));
-  }
+  const realPlayers = players.filter(p => !isByePlayer(p));
+  const byePlayers = players.filter(p => isByePlayer(p));
+  const groupArrays = distributePlayersAndByesAcrossGroups(realPlayers, byePlayers, groupCount);
 
   let matchOrder = 0;
 
@@ -241,22 +328,17 @@ export async function generateRoundRobinMatches(
     for (let i = 0; i < scheduled.length; i++) {
       const sm = scheduled[i];
       const scorer = scorerIds[i] ? groupPlayers.find(p => p.id === scorerIds[i]) : null;
-      await storage.createMatch({
-        tournamentId,
-        stage: "GROUP",
-        roundKey: `R${sm.round}`,
-        groupId: group.id,
-        playerAId: sm.playerA.id,
-        playerBId: sm.playerB.id,
-        scoreA: 0,
-        scoreB: 0,
-        bestOf,
-        status: "PENDING",
-        winnerId: null,
-        order: matchOrder++,
-        scorerId: scorerIds[i],
-        scorerName: scorer?.name || null,
-      });
+      await storage.createMatch(
+        buildGroupMatchPayload(
+          tournamentId,
+          group.id,
+          sm,
+          bestOf,
+          matchOrder++,
+          scorerIds[i],
+          scorer?.name || null,
+        ) as any,
+      );
     }
   }
 
@@ -272,14 +354,15 @@ export async function generateKnockoutMatches(
   players: Player[],
   settings: TournamentSettings
 ): Promise<void> {
+  const realPlayers = players.filter(p => !isByePlayer(p));
   const seeded = settings.seeded || false;
-  const totalSlots = nextPowerOfTwo(players.length);
+  const totalSlots = nextPowerOfTwo(Math.max(2, realPlayers.length));
 
   let bracketPlayers: (Player | null)[];
   if (seeded) {
-    bracketPlayers = createSeededOrder(players);
+    bracketPlayers = createSeededOrder(realPlayers);
   } else {
-    bracketPlayers = [...players] as (Player | null)[];
+    bracketPlayers = [...realPlayers] as (Player | null)[];
     while (bracketPlayers.length < totalSlots) {
       bracketPlayers.push(null);
     }
@@ -288,16 +371,17 @@ export async function generateKnockoutMatches(
   const totalRounds = Math.log2(totalSlots);
   let matchOrder = 0;
 
-  let nextRoundSlots: (Player | null)[] = [];
+  let prevRoundAutoWinners: (number | null)[] = [];
 
   for (let round = 0; round < totalRounds; round++) {
     const roundKey = getRoundKey(totalSlots, round);
     const bestOf = getBestOfForRound(roundKey, settings);
+    const legsToWin = getLegsToWin(bestOf);
 
     if (
       roundKey === "F" &&
       settings.enableBronzeMedalMatch &&
-      players.length >= 4 &&
+      realPlayers.length >= 4 &&
       totalRounds >= 2
     ) {
       await storage.createMatch({
@@ -316,33 +400,54 @@ export async function generateKnockoutMatches(
       });
     }
 
-    const currentPlayers = round === 0 ? bracketPlayers : new Array(Math.pow(2, Math.log2(totalSlots) - round)).fill(null);
-    const matchCount = currentPlayers.length / 2;
+    const matchCount = totalSlots / Math.pow(2, round + 1);
+    const currentRoundAutoWinners: (number | null)[] = new Array(matchCount).fill(null);
 
     for (let m = 0; m < matchCount; m++) {
-      const playerA = round === 0 ? bracketPlayers[m * 2] : null;
-      const playerB = round === 0 ? bracketPlayers[m * 2 + 1] : null;
+      const playerAId = round === 0
+        ? (bracketPlayers[m * 2]?.id ?? null)
+        : (prevRoundAutoWinners[m * 2] ?? null);
+      const playerBId = round === 0
+        ? (bracketPlayers[m * 2 + 1]?.id ?? null)
+        : (prevRoundAutoWinners[m * 2 + 1] ?? null);
 
-      if (round === 0 && ((playerA && !playerB) || (!playerA && playerB))) {
-        const winner = playerA || playerB;
+      if (round === 0 && ((playerAId && !playerBId) || (!playerAId && playerBId))) {
+        const winnerId = (playerAId || playerBId)!;
+        currentRoundAutoWinners[m] = winnerId;
         await storage.createMatch({
           tournamentId,
           stage: "KNOCKOUT",
           roundKey,
           groupId: null,
-          playerAId: playerA?.id || null,
-          playerBId: playerB?.id || null,
-          scoreA: playerA ? 1 : 0,
-          scoreB: playerB ? 1 : 0,
-          bestOf: 1,
+          playerAId,
+          playerBId,
+          scoreA: playerAId ? legsToWin : 0,
+          scoreB: playerBId ? legsToWin : 0,
+          bestOf,
           status: "COMPLETED",
-          winnerId: winner!.id,
+          winnerId,
           order: matchOrder++,
-        });
+          boardNumber: null,
+        } as any);
         continue;
       }
 
-      if (round === 0 && !playerA && !playerB) {
+      if (round === 0 && !playerAId && !playerBId) {
+        await storage.createMatch({
+          tournamentId,
+          stage: "KNOCKOUT",
+          roundKey,
+          groupId: null,
+          playerAId: null,
+          playerBId: null,
+          scoreA: 0,
+          scoreB: 0,
+          bestOf,
+          status: "COMPLETED",
+          winnerId: null,
+          order: matchOrder++,
+          boardNumber: null,
+        } as any);
         continue;
       }
 
@@ -351,8 +456,8 @@ export async function generateKnockoutMatches(
         stage: "KNOCKOUT",
         roundKey,
         groupId: null,
-        playerAId: playerA?.id || null,
-        playerBId: playerB?.id || null,
+        playerAId,
+        playerBId,
         scoreA: 0,
         scoreB: 0,
         bestOf,
@@ -361,8 +466,9 @@ export async function generateKnockoutMatches(
         order: matchOrder++,
       });
     }
-  }
 
+    prevRoundAutoWinners = currentRoundAutoWinners;
+  }
 }
 
 export async function generateDoubleEliminationMatches(
@@ -370,53 +476,77 @@ export async function generateDoubleEliminationMatches(
   players: Player[],
   settings: TournamentSettings
 ): Promise<void> {
-  const totalSlots = nextPowerOfTwo(players.length);
+  const realPlayers = players.filter(p => !isByePlayer(p));
+  const totalSlots = nextPowerOfTwo(Math.max(2, realPlayers.length));
   const bestOf = settings.knockoutBestOf || 3;
+  const legsToWin = getLegsToWin(bestOf);
 
-  let bracketPlayers: (Player | null)[] = [...players];
-  while (bracketPlayers.length < totalSlots) {
-    bracketPlayers.push(null);
-  }
+  let bracketPlayers: (Player | null)[] = createSeededOrder(realPlayers);
 
   const wbRounds = Math.log2(totalSlots);
   let matchOrder = 0;
+  let prevRoundAutoWinners: (number | null)[] = [];
 
   for (let round = 0; round < wbRounds; round++) {
     const matchCount = totalSlots / Math.pow(2, round + 1);
     const roundKey = `WB_R${round + 1}`;
+    const currentRoundAutoWinners: (number | null)[] = new Array(matchCount).fill(null);
 
     for (let m = 0; m < matchCount; m++) {
-      const playerA = round === 0 ? bracketPlayers[m * 2] : null;
-      const playerB = round === 0 ? bracketPlayers[m * 2 + 1] : null;
+      const playerAId = round === 0
+        ? (bracketPlayers[m * 2]?.id ?? null)
+        : (prevRoundAutoWinners[m * 2] ?? null);
+      const playerBId = round === 0
+        ? (bracketPlayers[m * 2 + 1]?.id ?? null)
+        : (prevRoundAutoWinners[m * 2 + 1] ?? null);
 
-      if (round === 0 && ((playerA && !playerB) || (!playerA && playerB))) {
-        const winner = playerA || playerB;
+      if (round === 0 && ((playerAId && !playerBId) || (!playerAId && playerBId))) {
+        const winnerId = (playerAId || playerBId)!;
+        currentRoundAutoWinners[m] = winnerId;
         await storage.createMatch({
           tournamentId,
           stage: "WINNERS_BRACKET",
           roundKey,
           groupId: null,
-          playerAId: playerA?.id || null,
-          playerBId: playerB?.id || null,
-          scoreA: playerA ? 1 : 0,
-          scoreB: playerB ? 1 : 0,
-          bestOf: 1,
+          playerAId,
+          playerBId,
+          scoreA: playerAId ? legsToWin : 0,
+          scoreB: playerBId ? legsToWin : 0,
+          bestOf,
           status: "COMPLETED",
-          winnerId: winner!.id,
+          winnerId,
           order: matchOrder++,
-        });
+          boardNumber: null,
+        } as any);
         continue;
       }
 
-      if (round === 0 && !playerA && !playerB) continue;
+      if (round === 0 && !playerAId && !playerBId) {
+        await storage.createMatch({
+          tournamentId,
+          stage: "WINNERS_BRACKET",
+          roundKey,
+          groupId: null,
+          playerAId: null,
+          playerBId: null,
+          scoreA: 0,
+          scoreB: 0,
+          bestOf,
+          status: "COMPLETED",
+          winnerId: null,
+          order: matchOrder++,
+          boardNumber: null,
+        } as any);
+        continue;
+      }
 
       await storage.createMatch({
         tournamentId,
         stage: "WINNERS_BRACKET",
         roundKey,
         groupId: null,
-        playerAId: playerA?.id || null,
-        playerBId: playerB?.id || null,
+        playerAId,
+        playerBId,
         scoreA: 0,
         scoreB: 0,
         bestOf,
@@ -425,6 +555,8 @@ export async function generateDoubleEliminationMatches(
         order: matchOrder++,
       });
     }
+
+    prevRoundAutoWinners = currentRoundAutoWinners;
   }
 
   const lbRounds = Math.max(1, (wbRounds - 1) * 2);
@@ -475,11 +607,13 @@ export async function generateMultiStageMatches(
   const groupBestOf = settings.groupBestOf || 3;
   const promotedPerGroup = settings.promotedPerGroup || 2;
 
-  const playersPerGroup = Math.ceil(players.length / groupCount);
+  const realPlayers = players.filter(p => !isByePlayer(p));
+  const byePlayers = players.filter(p => isByePlayer(p));
+  const groupArrays = distributePlayersAndByesAcrossGroups(realPlayers, byePlayers, groupCount);
   let matchOrder = 0;
 
-  for (let g = 0; g < groupCount; g++) {
-    const groupPlayers = players.slice(g * playersPerGroup, (g + 1) * playersPerGroup);
+  for (let g = 0; g < groupArrays.length; g++) {
+    const groupPlayers = groupArrays[g];
     if (groupPlayers.length === 0) continue;
 
     const group = await storage.createGroup({
@@ -499,22 +633,17 @@ export async function generateMultiStageMatches(
     for (let i = 0; i < scheduled.length; i++) {
       const sm = scheduled[i];
       const scorer = scorerIds[i] ? groupPlayers.find(p => p.id === scorerIds[i]) : null;
-      await storage.createMatch({
-        tournamentId,
-        stage: "GROUP",
-        roundKey: `R${sm.round}`,
-        groupId: group.id,
-        playerAId: sm.playerA.id,
-        playerBId: sm.playerB.id,
-        scoreA: 0,
-        scoreB: 0,
-        bestOf: groupBestOf,
-        status: "PENDING",
-        winnerId: null,
-        order: matchOrder++,
-        scorerId: scorerIds[i],
-        scorerName: scorer?.name || null,
-      });
+      await storage.createMatch(
+        buildGroupMatchPayload(
+          tournamentId,
+          group.id,
+          sm,
+          groupBestOf,
+          matchOrder++,
+          scorerIds[i],
+          scorer?.name || null,
+        ) as any,
+      );
     }
   }
 
@@ -527,6 +656,13 @@ export async function generateMultiStageMatches(
   const knockoutPlayers = groupCount * promotedPerGroup;
   const totalSlots = nextPowerOfTwo(knockoutPlayers);
   const knockoutRounds = Math.log2(totalSlots);
+  const t34BoardCount = settings.enableThirdAndFourthPlaceBracket && groupCount >= 2 && groupCount <= 8
+    ? (settings.groupScheduleMode === "board_rotation" &&
+        settings.numberOfBoards &&
+        groupCount === settings.numberOfBoards * 2
+        ? settings.numberOfBoards
+        : groupCount)
+    : null;
 
   for (let round = 0; round < knockoutRounds; round++) {
     const matchCount = totalSlots / Math.pow(2, round + 1);
@@ -552,7 +688,8 @@ export async function generateMultiStageMatches(
         status: "PENDING",
         winnerId: null,
         order: matchOrder++,
-      });
+        ...(t34BoardCount !== null ? { boardNumber: t34BoardCount >= 3 ? 2 : 1 } : {}),
+      } as any);
     }
 
     for (let m = 0; m < matchCount; m++) {
@@ -569,7 +706,10 @@ export async function generateMultiStageMatches(
         status: "PENDING",
         winnerId: null,
         order: matchOrder++,
-      });
+        ...(t34BoardCount !== null
+          ? { boardNumber: getThirdFourthPlaceBoardNumber(m, false, t34BoardCount) }
+          : {}),
+      } as any);
     }
   }
 
@@ -643,6 +783,44 @@ export async function generateMultiStageMatches(
       }
     }
   }
+
+  if (settings.enableThirdAndFourthPlaceBracket && groupCount >= 2 && groupCount <= 8) {
+    const thirdFourthRounds = getThirdFourthPlaceRounds(groupCount * 2);
+    const boardCount = settings.groupScheduleMode === "board_rotation" &&
+      settings.numberOfBoards &&
+      groupCount === settings.numberOfBoards * 2
+      ? settings.numberOfBoards
+      : groupCount;
+    for (const { roundKey, matchCount } of thirdFourthRounds) {
+      const roundName = roundKey.slice("T34_".length);
+      const configuredLength = settings.thirdAndFourthPlaceBestOfByRound;
+      const bestOf = roundName === "R16"
+        ? configuredLength?.lastSixteen
+        : roundName === "QF"
+          ? configuredLength?.quarterFinal
+          : roundName === "SF"
+            ? configuredLength?.semiFinal
+            : configuredLength?.final;
+      const mainRoundKey = roundName === "R16" ? "R16" : roundName;
+      for (let matchIndex = 0; matchIndex < matchCount; matchIndex++) {
+        await storage.createMatch({
+          tournamentId,
+          stage: "KNOCKOUT",
+          roundKey,
+          groupId: null,
+          playerAId: null,
+          playerBId: null,
+          scoreA: 0,
+          scoreB: 0,
+          bestOf: bestOf || getBestOfForRound(mainRoundKey, settings),
+          status: "PENDING",
+          winnerId: null,
+          order: matchOrder++,
+          boardNumber: getThirdFourthPlaceBoardNumber(matchIndex, true, boardCount),
+        } as any);
+      }
+    }
+  }
 }
 
 export async function regenerateGroupMatchesFromMemberships(
@@ -705,7 +883,7 @@ async function applyBoardRotationSchedule(
 
   const allMatches = await storage.getMatchesByTournamentId(tournamentId);
   const groupMatches = allMatches
-    .filter(m => m.stage === 'GROUP')
+    .filter(m => m.stage === 'GROUP' && m.status !== 'COMPLETED')
     .sort((a, b) => a.order - b.order);
 
   const boardSequences: (typeof groupMatches)[] = [];

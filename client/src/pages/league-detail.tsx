@@ -73,6 +73,10 @@ interface PlayerMatch {
 interface LeagueStandings {
   league: League;
   tournaments: Array<{ id: number; name: string; status: string }>;
+  pointsSummary?: {
+    hasConsolationPoints: boolean;
+    hasHistoricalLegacyTournaments: boolean;
+  };
   standings: StandingRow[];
   shareToken: string | null;
 }
@@ -84,6 +88,14 @@ function getRoundDisplayName(roundKey: string): string {
     case 'F': return 'Final';
     case 'R16': return 'Round of 16';
     case 'R32': return 'Round of 32';
+    case 'BRONZE': return 'Bronze Medal Match';
+    case 'TP_QF': return '3rd Place QF';
+    case 'TP_SF': return '3rd Place SF';
+    case 'TP_F': return '3rd Place Final';
+    case 'T34_R16': return '3rd & 4th Place R16';
+    case 'T34_QF': return '3rd & 4th Place QF';
+    case 'T34_SF': return '3rd & 4th Place SF';
+    case 'T34_F': return '3rd & 4th Place Final';
     default:
       if (roundKey.startsWith('R')) return `Round ${roundKey.replace('R', '')}`;
       return roundKey;
@@ -281,21 +293,38 @@ export default function LeagueDetail() {
         )}
 
         <div className="flex flex-col gap-3">
-          <div className="flex items-center gap-3 flex-wrap text-sm text-muted-foreground" data-testid="text-points-system">
-            <span className="font-medium text-foreground">Points:</span>
-            <span>Group Stage — 5</span>
-            <span className="text-border">|</span>
-            <span>R16 — 8 (Bronze-enabled events)</span>
-            <span className="text-border">|</span>
-            <span>QF — 10</span>
-            <span className="text-border">|</span>
-            <span>SF / 4th Place — 20</span>
-            <span className="text-border">|</span>
-            <span>3rd Place (Bronze) — 25 when enabled</span>
-            <span className="text-border">|</span>
-            <span>Runner-Up — 30</span>
-            <span className="text-border">|</span>
-            <span>Winner — 40</span>
+          <div className="flex flex-col gap-1.5 text-sm text-muted-foreground" data-testid="text-points-system">
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="font-medium text-foreground">Main Points:</span>
+              <span>Group Stage — 5</span>
+              <span className="text-border">|</span>
+              <span>R16 — 8</span>
+              <span className="text-border">|</span>
+              <span>QF — 10</span>
+              <span className="text-border">|</span>
+              <span>SF — 20</span>
+              <span className="text-border">|</span>
+              <span>Runner-Up — 30</span>
+              <span className="text-border">|</span>
+              <span>Winner — 40</span>
+            </div>
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="font-medium text-amber-700 dark:text-amber-400">Consolation Points (when enabled):</span>
+              <span>R16 — 6</span>
+              <span className="text-border">|</span>
+              <span>QF — 8</span>
+              <span className="text-border">|</span>
+              <span>SF — 10</span>
+              <span className="text-border">|</span>
+              <span>Runner-Up — 15</span>
+              <span className="text-border">|</span>
+              <span>Winner — 20</span>
+            </div>
+            {data.pointsSummary?.hasHistoricalLegacyTournaments && (
+              <p className="text-xs text-muted-foreground">
+                Consolation finishing points apply automatically to eligible consolation tournaments created under the updated rules; earlier historical tournaments keep their original points.
+              </p>
+            )}
           </div>
 
           {(promoCount > 0 || relegCount > 0) && (

@@ -46,7 +46,7 @@ export interface IStorage {
   // Players
   getPlayersByTournamentId(tournamentId: number): Promise<Player[]>;
   createPlayer(player: InsertPlayer): Promise<Player>;
-  updatePlayer(id: number, data: { name: string }): Promise<Player>;
+  updatePlayer(id: number, data: { name?: string; seed?: number | null; isBye?: boolean }): Promise<Player>;
   deletePlayer(id: number): Promise<void>;
   
   // Groups
@@ -127,6 +127,7 @@ export interface IStorage {
 
   // Reset
   resetTournamentData(tournamentId: number): Promise<void>;
+  clearTournamentFixtures(tournamentId: number): Promise<void>;
 
   // Board Overlay Settings
   getBoardOverlaySettings(tournamentId: number, boardNumber: number): Promise<BoardOverlaySettings | undefined>;
@@ -224,8 +225,17 @@ export class DatabaseStorage implements IStorage {
     return newPlayer;
   }
 
-  async updatePlayer(id: number, data: { name: string }): Promise<Player> {
-    const [updated] = await db.update(players).set({ name: data.name }).where(eq(players.id, id)).returning();
+  async updatePlayer(id: number, data: { name?: string; seed?: number | null; isBye?: boolean }): Promise<Player> {
+    const updateData: Partial<typeof players.$inferInsert> = {};
+    if (data.name !== undefined) updateData.name = data.name;
+    if (data.seed !== undefined) updateData.seed = data.seed;
+    if (data.isBye !== undefined) updateData.isBye = data.isBye;
+    if (Object.keys(updateData).length === 0) {
+      const [existing] = await db.select().from(players).where(eq(players.id, id));
+      if (!existing) throw new Error(`Player ${id} not found`);
+      return existing;
+    }
+    const [updated] = await db.update(players).set(updateData).where(eq(players.id, id)).returning();
     return updated;
   }
 
@@ -604,6 +614,11 @@ export class DatabaseStorage implements IStorage {
 
   async resetTournamentData(tournamentId: number): Promise<void> {
     await db.delete(boardSessions).where(eq(boardSessions.tournamentId, tournamentId));
+    await db.delete(matches).where(eq(matches.tournamentId, tournamentId));
+    await db.delete(groups).where(eq(groups.tournamentId, tournamentId));
+  }
+
+  async clearTournamentFixtures(tournamentId: number): Promise<void> {
     await db.delete(matches).where(eq(matches.tournamentId, tournamentId));
     await db.delete(groups).where(eq(groups.tournamentId, tournamentId));
   }
