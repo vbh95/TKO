@@ -1579,15 +1579,16 @@ export default function TournamentDetail() {
     const boardNum = idx + 1;
     const activeMatch = matchesByOrder.find((m: any) =>
       m.status === 'IN_PROGRESS' &&
-      (m.boardNumber === boardNum || (m.groupId === group.id && !m.boardNumber))
+      getCurrentBoardNumber(m) === boardNum
     ) || null;
     const nextMatch = !activeMatch
       ? (matchesByOrder.find((m: any) => {
-          if (m.status !== 'PENDING' || m.boardNumber !== boardNum) return false;
+          if (m.status !== 'PENDING' || !m.playerAId || !m.playerBId) return false;
+          if (getCurrentBoardNumber(m) !== boardNum) return false;
           if (String(m.roundKey).startsWith('TP_') && !firstWaveR16Done) return false;
           return true;
         })
-        || matchesByOrder.find((m: any) => m.status === 'PENDING' && m.groupId === group.id && !m.boardNumber)
+        || matchesByOrder.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId && m.groupId === group.id && !m.boardNumber)
         || null)
       : null;
     return { boardNum, group, activeMatch, isLive: !!activeMatch, nextMatch };

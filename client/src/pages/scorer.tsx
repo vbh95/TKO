@@ -1323,7 +1323,7 @@ export default function ScorerPage() {
   const upcomingMatches = [
     ...naturalGroupQueue.filter(m => m !== nextUpMatch),
     ...adminAssigned.filter(m => m !== nextUpMatch && !naturalGroupQueue.includes(m)),
-  ].filter(m => isTPMatch(m) === isTPContext);
+  ];
 
 
   const handleTapMatch = (matchId: number) => {
@@ -2844,10 +2844,11 @@ export default function ScorerPage() {
             <CardContent className="p-0">
               <div className="divide-y">
                 {upcomingMatches.map((match) => {
+                  const canStartEarlyKnockout = !inProgressMatch && !match.groupId && Boolean(match.playerAId && match.playerBId);
                   return (
                     <div
                       key={match.id}
-                      className="flex items-center p-4 w-full"
+                      className="flex items-center p-4 w-full gap-3"
                       data-testid={`row-upcoming-match-${match.id}`}
                     >
                       <div className="flex-1 flex flex-col items-center gap-1">
@@ -2863,6 +2864,19 @@ export default function ScorerPage() {
                           </span>
                         )}
                       </div>
+                      {canStartEarlyKnockout && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleTapMatch(match.id)}
+                          disabled={startMatchMutation.isPending}
+                          className="shrink-0"
+                          data-testid={`button-start-upcoming-${match.id}`}
+                        >
+                          <Play className="w-3.5 h-3.5 mr-1" />
+                          Start
+                        </Button>
+                      )}
                     </div>
                   );
                 })}

@@ -5,6 +5,7 @@ import {
 } from "./third-place-bracket";
 import {
   getThirdFourthPlaceBoardNumber,
+  isConsolationRound,
   isThirdFourthPlaceRound,
 } from "@shared/third-fourth-place-bracket";
 
@@ -171,4 +172,61 @@ export function getEffectiveMatchBoardNumber(
   }
 
   return null;
+}
+
+const MAIN_ROUND_SEQUENCE = ["R64", "R32", "R16", "QF", "SF", "F"];
+const T34_ROUND_SEQUENCE = ["T34_R16", "T34_QF", "T34_SF", "T34_F"];
+const TP_ROUND_SEQUENCE = ["TP_R16", "TP_QF", "TP_SF", "TP_F"];
+
+/**
+ * Returns true if any genuine bracket feeder match feeding into `match` is not yet COMPLETED.
+ * Same-round matches and matches in independent brackets (Main vs Consolation) never block each other.
+ */
+export function hasIncompleteKnockoutFeeders(
+  match: ScheduledMatch,
+  allMatches: ScheduledMatch[],
+): boolean {
+  if (match.stage !== "KNOCKOUT") return false;
+
+  if (match.roundKey === "BRONZE") {
+    const semis = allMatches.filter(
+      item => item.stage === "KNOCKOUT" && item.roundKey === "SF",
+    );
+    return semis.length > 0 && semis.some(semi => semi.status !== "COMPLETED");
+  }
+
+  const sequence = isThirdFourthPlaceRound(match.roundKey)
+    ? T34_ROUND_SEQUENCE
+    : match.roundKey.startsWith("TP_")
+      ? TP_ROUND_SEQUENCE
+      : !isConsolationRound(match.roundKey)
+        ? MAIN_ROUND_SEQUENCE
+        : null;
+
+  if (!sequence) return false;
+
+  const roundSeqIdx = sequence.indexOf(match.roundKey);
+  if (roundSeqIdx <= 0) return false;
+
+  const prevRoundKey = sequence[roundSeqIdx - 1];
+  const prevRoundMatches = allMatches
+    .filter(item => item.stage === "KNOCKOUT" && item.roundKey === prevRoundKey)
+    .sort((a, b) => a.order - b.order);
+
+  // If the previous round does not exist in this bracket, `match` is in the first round of its bracket.
+  if (prevRoundMatches.length === 0) return false;
+
+  const currentRoundMatches = allMatches
+    .filter(item => item.stage === "KNOCKOUT" && item.roundKey === match.roundKey)
+    .sort((a, b) => a.order - b.order);
+  const matchIdx = currentRoundMatches.findIndex(item => item.id === match.id);
+  if (matchIdx < 0) return false;
+
+  const feederA = prevRoundMatches[matchIdx * 2];
+  const feederB = prevRoundMatches[matchIdx * 2 + 1];
+
+  return Boolean(
+    (feederA && feederA.status !== "COMPLETED") ||
+    (feederB && feederB.status !== "COMPLETED"),
+  );
 }

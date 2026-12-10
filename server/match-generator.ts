@@ -656,6 +656,13 @@ export async function generateMultiStageMatches(
   const knockoutPlayers = groupCount * promotedPerGroup;
   const totalSlots = nextPowerOfTwo(knockoutPlayers);
   const knockoutRounds = Math.log2(totalSlots);
+  const t34BoardCount = settings.enableThirdAndFourthPlaceBracket && groupCount >= 2 && groupCount <= 8
+    ? (settings.groupScheduleMode === "board_rotation" &&
+        settings.numberOfBoards &&
+        groupCount === settings.numberOfBoards * 2
+        ? settings.numberOfBoards
+        : groupCount)
+    : null;
 
   for (let round = 0; round < knockoutRounds; round++) {
     const matchCount = totalSlots / Math.pow(2, round + 1);
@@ -681,7 +688,8 @@ export async function generateMultiStageMatches(
         status: "PENDING",
         winnerId: null,
         order: matchOrder++,
-      });
+        ...(t34BoardCount !== null ? { boardNumber: t34BoardCount >= 3 ? 2 : 1 } : {}),
+      } as any);
     }
 
     for (let m = 0; m < matchCount; m++) {
@@ -698,7 +706,10 @@ export async function generateMultiStageMatches(
         status: "PENDING",
         winnerId: null,
         order: matchOrder++,
-      });
+        ...(t34BoardCount !== null
+          ? { boardNumber: getThirdFourthPlaceBoardNumber(m, false, t34BoardCount) }
+          : {}),
+      } as any);
     }
   }
 

@@ -38,6 +38,7 @@ import {
   getDefaultMatchBoardNumber,
   getEffectiveMatchBoardNumber,
   getTournamentBoardCount,
+  hasIncompleteKnockoutFeeders,
 } from "./board-assignment";
 import { withBoardOperationLocks } from "./board-operation-lock";
 import { getTournamentLeaguePoints } from "./league-points";
@@ -555,7 +556,7 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
       const existingMatch = firstRoundMatches[i];
       const finalPlayerAId = updates.playerAId ?? existingMatch.playerAId;
       const finalPlayerBId = updates.playerBId ?? existingMatch.playerBId;
-      if (finalPlayerAId && finalPlayerBId && allGroupsDone && !(existingMatch as any).boardNumber) {
+      if (finalPlayerAId && finalPlayerBId && !(existingMatch as any).boardNumber) {
         if (enableT34) {
           updates.boardNumber = getThirdFourthPlaceBoard(
             i,
@@ -563,17 +564,19 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
             groupCount,
             settings || {},
           );
-        } else if (enableTp && hasValidBoardRotation) {
-          if (splitThirdPlaceBoards) {
-            const halfBoards = nbBoards / 2;
-            updates.boardNumber = i < nbBoards
-              ? i + 1
-              : ((i - nbBoards) % halfBoards) + 1;
+        } else if (allGroupsDone) {
+          if (enableTp && hasValidBoardRotation) {
+            if (splitThirdPlaceBoards) {
+              const halfBoards = nbBoards / 2;
+              updates.boardNumber = i < nbBoards
+                ? i + 1
+                : ((i - nbBoards) % halfBoards) + 1;
+            } else {
+              updates.boardNumber = (i % nbBoards) + 1;
+            }
           } else {
-            updates.boardNumber = (i % nbBoards) + 1;
+            updates.boardNumber = i + 1;
           }
-        } else {
-          updates.boardNumber = i + 1;
         }
       }
       if (allGroupsDone && Boolean(finalPlayerAId) !== Boolean(finalPlayerBId)) {
@@ -2761,16 +2764,16 @@ export async function registerRoutes(
               return { error: { status: 400, message: "This match has no valid default board assignment" } };
             }
 
-            if (currentMatch.stage !== 'GROUP' && requestedBoardNumber !== null) {
-              const groupMatches = currentMatches.filter(item => item.groupId !== null);
-              if (!groupMatches.every(item => item.status === 'COMPLETED')) {
-                return {
-                  error: {
-                    status: 400,
-                    message: "Cannot assign knockout match to a board until all group stage matches are complete",
-                  },
-                };
-              }
+            if (
+              currentMatch.stage !== 'GROUP' &&
+              hasIncompleteKnockoutFeeders(currentMatch as any, currentMatches as any)
+            ) {
+              return {
+                error: {
+                  status: 400,
+                  message: "Complete the qualifying knockout matches before assigning this match",
+                },
+              };
             }
 
             const activeMatch = currentMatches.find(item =>
@@ -3422,16 +3425,14 @@ export async function registerRoutes(
           return { error: { status: 403, message: "Match is not assigned to this board" } };
         }
 
-        if (match.stage !== 'GROUP' && allMatches.some(item =>
-          item.stage !== 'GROUP' &&
-          item.order < match.order &&
-          item.status !== 'COMPLETED' &&
-          getEffectiveMatchBoardNumber(item, allMatches, groups, settings) === boardNumber,
-        )) {
+        if (
+          match.stage !== 'GROUP' &&
+          hasIncompleteKnockoutFeeders(match as any, allMatches as any)
+        ) {
           return {
             error: {
               status: 400,
-              message: "Complete the earlier knockout match on this board first",
+              message: "Complete the qualifying knockout matches before starting this match",
             },
           };
         }
