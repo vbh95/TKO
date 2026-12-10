@@ -2309,6 +2309,9 @@ export async function registerRoutes(
     }
 
     startingTournaments.add(id);
+    const createdByes: any[] = [];
+    let originalSeeds: Array<{ id: number; seed: number | null }> | null = null;
+    let generationStarted = false;
     try {
       const tournament = await storage.getTournament(id);
       if (!tournament) return res.status(404).json({ message: "Tournament not found" });
@@ -2316,9 +2319,10 @@ export async function registerRoutes(
         return res.status(401).json({ message: "Unauthorized" });
       }
 
-      const [existingPlayers, existingMatches] = await Promise.all([
+      const [existingPlayers, existingMatches, existingGroups] = await Promise.all([
         storage.getPlayersByTournamentId(id),
         storage.getMatchesByTournamentId(id),
+        storage.getGroupsByTournamentId(id),
       ]);
       const realPlayers = existingPlayers.filter(p => !isByePlayer(p));
       const existingByes = existingPlayers.filter(p => isByePlayer(p));
@@ -2347,7 +2351,7 @@ export async function registerRoutes(
 
       // Clean up any stale pre-start groups/matches/BYEs before generating atomically.
       clearLiveScoringForTournament(id);
-      if (existingMatches.length > 0) {
+      if (existingMatches.length > 0 || existingGroups.length > 0) {
         await storage.resetTournamentData(id);
       }
       for (const staleBye of existingByes) {
@@ -2365,7 +2369,10 @@ export async function registerRoutes(
         return a.id - b.id;
       });
 
+      generationStarted = true;
+
       if (shouldRandomize) {
+        originalSeeds = orderedRealPlayers.map(p => ({ id: p.id, seed: p.seed ?? null }));
         for (let i = orderedRealPlayers.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [orderedRealPlayers[i], orderedRealPlayers[j]] = [orderedRealPlayers[j], orderedRealPlayers[i]];
@@ -2376,7 +2383,6 @@ export async function registerRoutes(
         }
       }
 
-      const createdByes = [];
       for (let b = 0; b < attendanceCheck.byeCount; b++) {
         const byePlayer = await storage.createPlayer({
           name: "BYE",
@@ -2407,6 +2413,22 @@ export async function registerRoutes(
       });
     } catch (err) {
       console.error("Failed to start tournament:", err);
+      if (generationStarted) {
+        try {
+          await storage.resetTournamentData(id);
+          for (const bye of createdByes) {
+            await storage.deletePlayer(bye.id);
+          }
+          if (originalSeeds) {
+            for (const orig of originalSeeds) {
+              await storage.updatePlayer(orig.id, { seed: orig.seed });
+            }
+          }
+          await storage.updateTournament(id, { status: "NOT_STARTED" });
+        } catch (rollbackErr) {
+          console.error("Failed to roll back partial tournament start:", rollbackErr);
+        }
+      }
       res.status(500).json({ message: "Failed to start tournament" });
     } finally {
       startingTournaments.delete(id);
