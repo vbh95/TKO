@@ -5,7 +5,7 @@ import { queryClient } from "@/lib/queryClient";
 import { api } from "@shared/routes";
 import { Loader2, Trophy, Eye, Sun, Moon, Check, ChevronDown, Crosshair } from "lucide-react";
 import { useTheme } from "@/hooks/use-theme";
-import tkoLogoFull from "@assets/TKO_White-04_1771178906649.png";
+import tkoLogoFull from "@/assets/tko-logo-white-full.png";
 import { useSocket } from "@/hooks/use-socket";
 import { calcStandings } from "@/lib/standings";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";

@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import tkoLogoFull from "@assets/TKO_White-04_1771178906649.png";
+import tkoLogoFull from "@/assets/tko-logo-white-full.png";
 
 interface StandingRow {
   position: number;

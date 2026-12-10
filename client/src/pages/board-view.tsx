@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Loader2, Trophy, Target, Wifi, WifiOff, Eye, Sun, Moon } from "lucide-react";
 import { useTheme } from "@/hooks/use-theme";
-import tkoLogoFull from "@assets/TKO_White-03_1771177730967.png";
+import tkoLogoFull from "@/assets/tko-logo-white-wordmark.png";
 import { useSocket } from "@/hooks/use-socket";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
