@@ -16,7 +16,7 @@ import {
   isByePlayer,
   validateAttendanceForStart,
 } from "@shared/bye-utils";
-import { selectBoardPendingQueue } from "@shared/board-queue";
+import { getGroupStageProgress, selectBoardPendingQueue } from "@shared/board-queue";
 import { LayoutShell } from "@/components/layout-shell";
 import { MatchScoreInput } from "@/components/match-score-input";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -1076,6 +1076,7 @@ export default function TournamentDetail() {
   const getCurrentBoardNumber = (match: any) =>
     match.boardNumber ?? match.effectiveBoardNumber ??
     (match.stage === 'GROUP' ? getNaturalBoardNumber(match.groupId) : null);
+  const groupStageProgress = getGroupStageProgress(matches);
   const renderKnockoutBoardControl = (
     match: any,
     playerAName: string,
@@ -1083,7 +1084,7 @@ export default function TournamentDetail() {
     bracketName: string,
   ) => {
     const currentBoardNumber = getCurrentBoardNumber(match);
-    if (match.status !== "PENDING") {
+    if (match.status !== "PENDING" || !groupStageProgress.isComplete) {
       return currentBoardNumber ? (
         <Badge variant="outline" className="text-xs gap-1">
           <Monitor className="w-3 h-3" /> Board {currentBoardNumber}
@@ -1587,6 +1588,7 @@ export default function TournamentDetail() {
           boardNumber: boardNum,
           naturalGroupId: group.id,
           isBoardRotation: validBoardRotation,
+          knockoutUnlocked: groupStageProgress.isComplete,
           getEffectiveBoard: getCurrentBoardNumber,
           isAllowed: (m: any) => !(String(m.roundKey).startsWith('TP_') && !firstWaveR16Done),
         }).nextUpMatch

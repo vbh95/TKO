@@ -1,123 +1,103 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { selectBoardPendingQueue } from "../shared/board-queue";
+import {
+  areAllGroupMatchesComplete,
+  getGroupStageProgress,
+  selectBoardPendingQueue,
+} from "../shared/board-queue";
 
-test("Board 4 scenario: natural group matches with NULL boardNumber take priority over confirmed knockout match with numeric boardNumber", () => {
-  const board4Matches = [
+test("Tournament-wide group completion gate: Board 4 plays remaining Group D matches while Boards 1-3 wait until all 60 group matches complete", () => {
+  const allMatches = [
+    // Groups A, B, C complete (simulated representative completed group matches)
+    { id: 1, stage: "GROUP", roundKey: "R5", groupId: 676, boardNumber: null, order: 1, status: "COMPLETED", playerAId: 1, playerBId: 2 },
+    { id: 2, stage: "GROUP", roundKey: "R5", groupId: 677, boardNumber: null, order: 2, status: "COMPLETED", playerAId: 3, playerBId: 4 },
+    { id: 3, stage: "GROUP", roundKey: "R5", groupId: 678, boardNumber: null, order: 3, status: "COMPLETED", playerAId: 5, playerBId: 6 },
+    // Group D has 2 remaining matches (NULL stored boardNumber)
     { id: 8429, stage: "GROUP", roundKey: "R5", groupId: 679, boardNumber: null, order: 58, status: "PENDING", playerAId: 101, playerBId: 102 },
     { id: 8430, stage: "GROUP", roundKey: "R5", groupId: 679, boardNumber: null, order: 59, status: "PENDING", playerAId: 103, playerBId: 104 },
-    { id: 8439, stage: "KNOCKOUT", roundKey: "T34_QF", groupId: null, boardNumber: 4, order: 68, status: "PENDING", playerAId: 201, playerBId: null },
-    { id: 8441, stage: "KNOCKOUT", roundKey: "T34_QF", groupId: null, boardNumber: 4, order: 70, status: "PENDING", playerAId: 202, playerBId: 203 },
-    { id: 8443, stage: "KNOCKOUT", roundKey: "T34_SF", groupId: null, boardNumber: 4, order: 72, status: "PENDING", playerAId: null, playerBId: null },
+    // Confirmed knockout matches already populated progressively on Boards 1-4
+    { id: 8431, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 1, order: 60, status: "PENDING", playerAId: 1, playerBId: 4 },
+    { id: 8434, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 2, order: 63, status: "PENDING", playerAId: 2, playerBId: 3 },
+    { id: 8438, stage: "KNOCKOUT", roundKey: "T34_QF", groupId: null, boardNumber: 3, order: 67, status: "PENDING", playerAId: 5, playerBId: 6 },
+    { id: 8441, stage: "KNOCKOUT", roundKey: "T34_QF", groupId: null, boardNumber: 4, order: 70, status: "PENDING", playerAId: 7, playerBId: 8 },
   ];
 
-  const initial = selectBoardPendingQueue(board4Matches, {
-    boardNumber: 4,
-    naturalGroupId: 679,
-    isBoardRotation: false,
-  });
+  const progress = getGroupStageProgress(allMatches);
+  assert.deepEqual(progress, { total: 5, completed: 3, remaining: 2, isComplete: false });
+  assert.equal(areAllGroupMatchesComplete(allMatches), false);
 
-  assert.equal(initial.nextUpMatch?.id, 8429, "First outstanding Group D match (8429) must be Next Up");
-  assert.deepEqual(
-    initial.upcomingMatches.map(m => m.id),
-    [8430, 8441],
-    "Second Group D match (8430) precedes confirmed Consolation QF4 (8441); unconfirmed matches excluded",
-  );
+  // Boards 1, 2, 3 finished their own groups but MUST WAIT — no knockout matches unlocked!
+  for (const [boardNumber, naturalGroupId] of [[1, 676], [2, 677], [3, 678]] as const) {
+    const q = selectBoardPendingQueue(allMatches, { boardNumber, naturalGroupId, isBoardRotation: false });
+    assert.equal(q.nextUpMatch, null, `Board ${boardNumber} must wait until all groups finish`);
+    assert.deepEqual(q.upcomingMatches, []);
+  }
 
-  // Automatic handover after 8429 completes -> 8430 becomes Next Up
-  const afterFirst = selectBoardPendingQueue(
-    board4Matches.map(m => (m.id === 8429 ? { ...m, status: "COMPLETED" } : m)),
-    { boardNumber: 4, naturalGroupId: 679, isBoardRotation: false },
-  );
-  assert.equal(afterFirst.nextUpMatch?.id, 8430);
-  assert.deepEqual(afterFirst.upcomingMatches.map(m => m.id), [8441]);
+  // Board 4 presents ONLY Group D matches (8429, then 8430) — Consolation QF4 (8441) stays locked!
+  const board4Before = selectBoardPendingQueue(allMatches, { boardNumber: 4, naturalGroupId: 679, isBoardRotation: false });
+  assert.equal(board4Before.nextUpMatch?.id, 8429);
+  assert.deepEqual(board4Before.upcomingMatches.map(m => m.id), [8430]);
 
-  // Automatic handover after final group match (8430) completes -> transitions cleanly to Consolation QF4 (8441)
-  const afterFinalGroup = selectBoardPendingQueue(
-    board4Matches.map(m => (m.id === 8429 || m.id === 8430 ? { ...m, status: "COMPLETED" } : m)),
-    { boardNumber: 4, naturalGroupId: 679, isBoardRotation: false },
-  );
-  assert.equal(afterFinalGroup.nextUpMatch?.id, 8441);
-  assert.deepEqual(afterFinalGroup.upcomingMatches, []);
+  // After 8429 completes -> 8430 is Next Up, knockout still locked
+  const after8429 = allMatches.map(m => (m.id === 8429 ? { ...m, status: "COMPLETED" } : m));
+  assert.equal(selectBoardPendingQueue(after8429, { boardNumber: 1, naturalGroupId: 676 }).nextUpMatch, null);
+  assert.equal(selectBoardPendingQueue(after8429, { boardNumber: 4, naturalGroupId: 679 }).nextUpMatch?.id, 8430);
+
+  // After final group match (8430) completes -> ALL 4 boards unlock their knockout queues!
+  const afterAllGroups = allMatches.map(m => (m.id === 8429 || m.id === 8430 ? { ...m, status: "COMPLETED" } : m));
+  assert.equal(areAllGroupMatchesComplete(afterAllGroups), true);
+  assert.equal(selectBoardPendingQueue(afterAllGroups, { boardNumber: 1, naturalGroupId: 676 }).nextUpMatch?.id, 8431);
+  assert.equal(selectBoardPendingQueue(afterAllGroups, { boardNumber: 2, naturalGroupId: 677 }).nextUpMatch?.id, 8434);
+  assert.equal(selectBoardPendingQueue(afterAllGroups, { boardNumber: 3, naturalGroupId: 678 }).nextUpMatch?.id, 8438);
+  assert.equal(selectBoardPendingQueue(afterAllGroups, { boardNumber: 4, naturalGroupId: 679 }).nextUpMatch?.id, 8441);
 });
 
-test("three-tier priority: manually reassigned guest group > board's own group > eligible knockout", () => {
-  const matches = [
+test("group stage priority: manually reassigned guest group > board's own group (standard & board rotation)", () => {
+  const standardMatches = [
     { id: 1, stage: "GROUP", roundKey: "R5", groupId: 10, boardNumber: null, order: 10, status: "PENDING", playerAId: 1, playerBId: 2 },
     { id: 2, stage: "GROUP", roundKey: "R5", groupId: 11, boardNumber: 1, order: 25, status: "PENDING", playerAId: 3, playerBId: 4 },
     { id: 3, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 1, order: 60, status: "PENDING", playerAId: 5, playerBId: 6 },
-    { id: 4, stage: "KNOCKOUT", roundKey: "T34_QF", groupId: null, boardNumber: 1, order: 67, status: "PENDING", playerAId: 7, playerBId: 8 },
   ];
 
-  const queue = selectBoardPendingQueue(matches, {
+  const stdQueue = selectBoardPendingQueue(standardMatches, {
     boardNumber: 1,
     naturalGroupId: 10,
     isBoardRotation: false,
   });
+  assert.deepEqual(stdQueue.guestGroupMatches.map(m => m.id), [2]);
+  assert.deepEqual(stdQueue.ownGroupMatches.map(m => m.id), [1]);
+  assert.deepEqual(stdQueue.knockoutMatches, [], "Knockout stays locked while group matches are pending");
+  assert.deepEqual(stdQueue.orderedQueue.map(m => m.id), [2, 1]);
 
-  assert.deepEqual(queue.guestGroupMatches.map(m => m.id), [2]);
-  assert.deepEqual(queue.ownGroupMatches.map(m => m.id), [1]);
-  assert.deepEqual(queue.knockoutMatches.map(m => m.id), [3, 4]);
-  assert.deepEqual(queue.orderedQueue.map(m => m.id), [2, 1, 3, 4]);
-  assert.equal(queue.nextUpMatch?.id, 2);
-});
-
-test("board rotation mode: numeric boardNumber group matches take priority over confirmed knockout matches", () => {
-  const matches = [
+  const rotationMatches = [
     { id: 10, stage: "GROUP", roundKey: "R4", groupId: 1, boardNumber: 2, order: 20, status: "PENDING", playerAId: 1, playerBId: 2 },
     { id: 11, stage: "GROUP", roundKey: "R4", groupId: 2, boardNumber: 2, order: 21, status: "PENDING", playerAId: 3, playerBId: 4 },
-    { id: 12, stage: "GROUP", roundKey: "R4", groupId: 3, boardNumber: 1, order: 19, status: "PENDING", playerAId: 5, playerBId: 6 },
     { id: 13, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 2, order: 61, status: "PENDING", playerAId: 7, playerBId: 8 },
-    { id: 14, stage: "KNOCKOUT", roundKey: "TP_QF", groupId: null, boardNumber: 2, order: 65, status: "PENDING", playerAId: 9, playerBId: 10 },
   ];
-
-  const queue = selectBoardPendingQueue(matches, {
+  const rotQueue = selectBoardPendingQueue(rotationMatches, {
     boardNumber: 2,
     naturalGroupId: 1,
     isBoardRotation: true,
   });
-
-  assert.deepEqual(queue.guestGroupMatches, []);
-  assert.deepEqual(queue.ownGroupMatches.map(m => m.id), [10, 11]);
-  assert.deepEqual(queue.knockoutMatches.map(m => m.id), [13, 14]);
-  assert.equal(queue.nextUpMatch?.id, 10);
-  assert.deepEqual(queue.upcomingMatches.map(m => m.id), [11, 13, 14]);
+  assert.deepEqual(rotQueue.ownGroupMatches.map(m => m.id), [10, 11]);
+  assert.deepEqual(rotQueue.knockoutMatches, []);
+  assert.equal(rotQueue.nextUpMatch?.id, 10);
 });
 
-test("independent board progression: finished boards advance to knockout while unfinished board stays in group stage", () => {
-  const allMatches = [
-    // Board 1 (Group A complete) -> Main QF1 ready
-    { id: 101, stage: "GROUP", groupId: 1, boardNumber: null, order: 1, status: "COMPLETED", playerAId: 1, playerBId: 2 },
-    { id: 201, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 1, order: 60, status: "PENDING", playerAId: 1, playerBId: 3 },
-    // Board 4 (Group D has 1 pending) -> Group D match must beat Consolation QF4
-    { id: 104, stage: "GROUP", groupId: 4, boardNumber: null, order: 58, status: "PENDING", playerAId: 7, playerBId: 8 },
-    { id: 204, stage: "KNOCKOUT", roundKey: "T34_QF", groupId: null, boardNumber: 4, order: 70, status: "PENDING", playerAId: 9, playerBId: 10 },
+test("auto-resolved BYE group matches count as completed toward the group completion gate", () => {
+  const matchesWithBye = [
+    { id: 1, stage: "GROUP", groupId: 1, boardNumber: null, order: 1, status: "COMPLETED", playerAId: 1, playerBId: 99 }, // auto-resolved BYE
+    { id: 2, stage: "GROUP", groupId: 1, boardNumber: null, order: 2, status: "COMPLETED", playerAId: 1, playerBId: 2 },
+    { id: 3, stage: "KNOCKOUT", roundKey: "SF", groupId: null, boardNumber: 1, order: 10, status: "PENDING", playerAId: 1, playerBId: 2 },
   ];
-
-  const board1 = selectBoardPendingQueue(allMatches, { boardNumber: 1, naturalGroupId: 1, isBoardRotation: false });
-  const board4 = selectBoardPendingQueue(allMatches, { boardNumber: 4, naturalGroupId: 4, isBoardRotation: false });
-
-  assert.equal(board1.nextUpMatch?.id, 201, "Board 1 advances independently to Main QF1");
-  assert.equal(board4.nextUpMatch?.id, 104, "Board 4 stays on its unfinished Group D match");
+  assert.equal(areAllGroupMatchesComplete(matchesWithBye), true);
+  assert.equal(selectBoardPendingQueue(matchesWithBye, { boardNumber: 1, naturalGroupId: 1 }).nextUpMatch?.id, 3);
 });
 
-test("consistent queues across standard tournaments (no consolation), original 3rd place, and manual cross-bracket overrides", () => {
-  const standardMatches = [
-    { id: 1, stage: "GROUP", groupId: 1, boardNumber: 1, order: 5, status: "PENDING", playerAId: 1, playerBId: 2 },
-    { id: 2, stage: "KNOCKOUT", roundKey: "SF", groupId: null, boardNumber: 1, order: 30, status: "PENDING", playerAId: 3, playerBId: 4 },
+test("standalone knockout (no group matches) has knockout unlocked immediately", () => {
+  const koOnly = [
+    { id: 10, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 1, order: 1, status: "PENDING", playerAId: 1, playerBId: 2 },
   ];
-  const stdQueue = selectBoardPendingQueue(standardMatches, { boardNumber: 1, naturalGroupId: 1, isBoardRotation: false });
-  assert.equal(stdQueue.nextUpMatch?.id, 1, "Group match with numeric boardNumber still beats knockout match");
-
-  // Original 3rd place bracket with TP wave gate respected via isAllowed
-  const tpMatches = [
-    { id: 10, stage: "KNOCKOUT", roundKey: "TP_QF", groupId: null, boardNumber: 3, order: 70, status: "PENDING", playerAId: 1, playerBId: 2 },
-    { id: 11, stage: "KNOCKOUT", roundKey: "QF", groupId: null, boardNumber: 3, order: 62, status: "PENDING", playerAId: 3, playerBId: 4 },
-  ];
-  const gated = selectBoardPendingQueue(tpMatches, {
-    boardNumber: 3,
-    naturalGroupId: 3,
-    isAllowed: m => !String(m.roundKey).startsWith("TP_"),
-  });
-  assert.equal(gated.nextUpMatch?.id, 11);
+  assert.equal(areAllGroupMatchesComplete(koOnly), true);
+  assert.equal(selectBoardPendingQueue(koOnly, { boardNumber: 1 }).nextUpMatch?.id, 10);
 });

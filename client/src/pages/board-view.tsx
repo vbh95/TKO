@@ -181,6 +181,7 @@ export default function BoardView() {
     boardNumber: boardNum,
     naturalGroupId: group?.id ?? null,
     isBoardRotation,
+    knockoutUnlocked: (data as any).groupStageProgress?.isComplete ?? true,
   });
   const currentMatchIsBronze = currentMatch?.roundKey === 'BRONZE';
   const nextPendingIsBronze = nextPending?.roundKey === 'BRONZE';

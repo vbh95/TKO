@@ -368,3 +368,85 @@ test("same-round knockout matches can be played in any order while genuine brack
 
   assert.equal(rows.tournaments[0].status, "COMPLETED");
 });
+
+test("server-side tournament-wide group completion gate blocks premature knockout start/score/assignment while preserving progressive bracket population and auto-unlocking on final group match", async () => {
+  const { rows, request } = await createHarness();
+
+  const created = await request("post", api.tournaments.create.path, {
+    name: "Group Gate 24P",
+    type: "MULTI_STAGE",
+    randomize: false,
+    playerNames: Array.from({ length: 24 }, (_, i) => `P${i + 1}`),
+    settings: {
+      targetCapacity: 24,
+      groupCount: 4,
+      groupBestOf: 3,
+      promotedPerGroup: 2,
+      seeded: true,
+      knockoutBestOfByRound: { quarterFinal: 5, semiFinal: 7, final: 9 },
+      enableThirdAndFourthPlaceBracket: true,
+      thirdAndFourthPlaceBestOfByRound: { quarterFinal: 5, semiFinal: 5, final: 7 },
+    },
+  });
+  assert.equal(created.statusCode, 201);
+  const tid = created.data.id;
+  const groups = rows.groups.filter(g => g.tournamentId === tid).sort((a, b) => a.name.localeCompare(b.name));
+
+  // Complete Groups A, B, C (45/45) and 13/15 of Group D (total 58/60)
+  const groupDMatches = rows.matches.filter(m => m.groupId === groups[3].id).sort((a, b) => a.order - b.order);
+  const toComplete = rows.matches.filter(
+    m => m.stage === "GROUP" && m.id !== groupDMatches[13].id && m.id !== groupDMatches[14].id,
+  );
+  for (const gm of toComplete) {
+    await request("put", api.matches.update.path, { scoreA: 2, scoreB: 0 }, { id: `${gm.id}` });
+  }
+
+  // Progressive bracket population MUST still have confirmed Main QF1, Main QF4, Consolation QF1, Consolation QF4!
+  const mainQf1 = rows.matches.find(m => m.roundKey === "QF" && m.boardNumber === 1 && m.playerAId && m.playerBId);
+  const conQf4 = rows.matches.find(m => m.roundKey === "T34_QF" && m.boardNumber === 4 && m.playerAId && m.playerBId);
+  assert.ok(mainQf1, "Main QF1 should be progressively populated");
+  assert.ok(conQf4, "Consolation QF4 should be progressively populated");
+
+  // Scorer data on Boards 1, 2, 3 must withhold knockout matches and report 58/60 group progress
+  for (const bn of [1, 2, 3]) {
+    const boardRes = await request("get", "/api/scorer/board-data", {}, {}, { tournamentId: tid, boardNumber: bn });
+    assert.equal(boardRes.statusCode, 200);
+    assert.deepEqual(boardRes.data.groupStageProgress, { total: 60, completed: 58, remaining: 2, isComplete: false });
+    assert.equal(boardRes.data.matches.filter((m: any) => m.stage !== "GROUP").length, 0, `Board ${bn} must not receive knockout matches yet`);
+  }
+
+  // Scorer data on Board 4 must return ONLY Group D matches (2 pending) and 0 knockout matches
+  const board4Res = await request("get", "/api/scorer/board-data", {}, {}, { tournamentId: tid, boardNumber: 4 });
+  assert.equal(board4Res.data.matches.filter((m: any) => m.stage !== "GROUP").length, 0);
+  const pendingBoard4 = board4Res.data.matches.filter((m: any) => m.status === "PENDING");
+  assert.deepEqual(pendingBoard4.map((m: any) => m.id), [groupDMatches[13].id, groupDMatches[14].id]);
+
+  // Backend MUST reject premature knockout start, scorer result, admin result, and manual knockout board assignment
+  const prematureStart = await request("post", "/api/scorer/matches/:matchId/start", {}, { matchId: `${mainQf1.id}` }, { tournamentId: tid, boardNumber: 1 });
+  assert.equal(prematureStart.statusCode, 409);
+
+  const prematureAdminScore = await request("put", api.matches.update.path, { scoreA: 3, scoreB: 0 }, { id: `${mainQf1.id}` });
+  assert.equal(prematureAdminScore.statusCode, 409);
+
+  const prematureManualBoard = await request("patch", "/api/tournaments/:id/matches/:matchId/board", { boardNumber: 2 }, { id: `${tid}`, matchId: `${mainQf1.id}` });
+  assert.equal(prematureManualBoard.statusCode, 409);
+
+  // Manual GROUP board assignment MUST still work during group stage!
+  const manualGroupMove = await request("patch", "/api/tournaments/:id/matches/:matchId/board", { boardNumber: 1 }, { id: `${tid}`, matchId: `${groupDMatches[14].id}` });
+  assert.equal(manualGroupMove.statusCode, 200);
+  await request("patch", "/api/tournaments/:id/matches/:matchId/board", { boardNumber: null }, { id: `${tid}`, matchId: `${groupDMatches[14].id}` });
+
+  // Complete the final 2 Group D matches -> all 4 boards unlock their knockout queues immediately!
+  await request("put", api.matches.update.path, { scoreA: 2, scoreB: 0 }, { id: `${groupDMatches[13].id}` });
+  await request("put", api.matches.update.path, { scoreA: 2, scoreB: 0 }, { id: `${groupDMatches[14].id}` });
+
+  for (const bn of [1, 2, 3, 4]) {
+    const unlockedBoard = await request("get", "/api/scorer/board-data", {}, {}, { tournamentId: tid, boardNumber: bn });
+    assert.deepEqual(unlockedBoard.data.groupStageProgress, { total: 60, completed: 60, remaining: 0, isComplete: true });
+    assert.ok(unlockedBoard.data.matches.filter((m: any) => m.stage !== "GROUP").length > 0, `Board ${bn} unlocks knockout matches once all 60 group matches complete`);
+  }
+
+  // Knockout start and manual board reassignment now succeed!
+  const unlockedStart = await request("post", "/api/scorer/matches/:matchId/start", {}, { matchId: `${mainQf1.id}` }, { tournamentId: tid, boardNumber: 1 });
+  assert.equal(unlockedStart.statusCode, 200);
+});

@@ -49,6 +49,12 @@ interface BoardData {
   };
   boardNumber: number;
   totalBoards: number;
+  groupStageProgress?: {
+    total: number;
+    completed: number;
+    remaining: number;
+    isComplete: boolean;
+  };
   players: Array<{
     id: number;
     name: string;
@@ -1304,11 +1310,18 @@ export default function ScorerPage() {
   const isBoardRotation = (tournament.settings as any)?.groupScheduleMode === "board_rotation" &&
     Number.isInteger((tournament.settings as any)?.numberOfBoards) &&
     ((tournament.settings as any)?.numberOfBoards || 0) > 0;
+  const groupStageProgress = data.groupStageProgress ?? {
+    total: 0,
+    completed: 0,
+    remaining: 0,
+    isComplete: true,
+  };
 
   const { nextUpMatch, upcomingMatches } = selectBoardPendingQueue(matches, {
     boardNumber,
     naturalGroupId,
     isBoardRotation,
+    knockoutUnlocked: groupStageProgress.isComplete,
   });
 
   const waitingMatches = matches.filter(m => m.status === 'PENDING' && (!m.playerAId || !m.playerBId));
@@ -2805,7 +2818,24 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {!inProgressMatch && !nextUpMatch && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
+        {!inProgressMatch && !nextUpMatch && !groupStageProgress.isComplete && (
+          <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-group-stage">
+            <CardContent className="py-12 text-center space-y-2">
+              <Loader2 className="w-12 h-12 text-primary mx-auto mb-3 animate-spin" />
+              <h2 className="text-xl font-bold">Waiting for Remaining Group Matches</h2>
+              <p className="text-muted-foreground">
+                Waiting for remaining group-stage matches to finish.
+              </p>
+              {groupStageProgress.total > 0 && (
+                <p className="text-sm font-medium text-primary" data-testid="text-group-stage-progress">
+                  {groupStageProgress.completed} of {groupStageProgress.total} group-stage matches complete
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {!inProgressMatch && !nextUpMatch && groupStageProgress.isComplete && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
           <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-for-assignment">
             <CardContent className="py-12 text-center">
               <Loader2 className="w-12 h-12 text-primary mx-auto mb-4 animate-spin" />
@@ -2815,7 +2845,7 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
+        {groupStageProgress.isComplete && allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
           <Card className="border-2 border-dashed" data-testid="card-all-done">
             <CardContent className="py-12 text-center">
               <Trophy className="w-12 h-12 text-yellow-500 mx-auto mb-4" />

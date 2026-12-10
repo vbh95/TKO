@@ -11,10 +11,18 @@ export type BoardQueueMatch = {
   playerBId?: number | null;
 };
 
+export interface GroupStageProgress {
+  total: number;
+  completed: number;
+  remaining: number;
+  isComplete: boolean;
+}
+
 export interface SelectBoardPendingQueueOptions<T extends BoardQueueMatch> {
   boardNumber: number;
   naturalGroupId?: number | null;
   isBoardRotation?: boolean;
+  knockoutUnlocked?: boolean;
   getEffectiveBoard?: (match: T) => number | null;
   isAllowed?: (match: T) => boolean;
 }
@@ -31,6 +39,32 @@ export interface BoardPendingQueueResult<T extends BoardQueueMatch> {
 function isGroupStageMatch(match: BoardQueueMatch): boolean {
   if (match.stage) return match.stage === "GROUP";
   return match.groupId != null;
+}
+
+/**
+ * Computes tournament-wide group-stage completion progress.
+ * Automatically resolved group-stage BYEs have status === "COMPLETED" and count as completed.
+ * Non-group tournaments (total === 0) report isComplete: true.
+ */
+export function getGroupStageProgress(matches: readonly BoardQueueMatch[]): GroupStageProgress {
+  let total = 0;
+  let completed = 0;
+  for (const match of matches) {
+    if (!isGroupStageMatch(match)) continue;
+    total++;
+    if (match.status === "COMPLETED") completed++;
+  }
+  const remaining = Math.max(0, total - completed);
+  return {
+    total,
+    completed,
+    remaining,
+    isComplete: remaining === 0,
+  };
+}
+
+export function areAllGroupMatchesComplete(matches: readonly BoardQueueMatch[]): boolean {
+  return getGroupStageProgress(matches).isComplete;
 }
 
 function compareByOrder(a: BoardQueueMatch, b: BoardQueueMatch): number {
@@ -55,6 +89,7 @@ export function selectBoardPendingQueue<T extends BoardQueueMatch>(
     boardNumber,
     naturalGroupId = null,
     isBoardRotation = false,
+    knockoutUnlocked = areAllGroupMatchesComplete(matches),
     getEffectiveBoard,
     isAllowed,
   } = options;
@@ -69,6 +104,7 @@ export function selectBoardPendingQueue<T extends BoardQueueMatch>(
     if (isAllowed && !isAllowed(match)) continue;
 
     const isGroup = isGroupStageMatch(match);
+    if (!isGroup && !knockoutUnlocked) continue;
 
     if (getEffectiveBoard) {
       if (getEffectiveBoard(match) !== boardNumber) continue;

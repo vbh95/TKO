@@ -40,6 +40,10 @@ import {
   getTournamentBoardCount,
   hasIncompleteKnockoutFeeders,
 } from "./board-assignment";
+import {
+  areAllGroupMatchesComplete,
+  getGroupStageProgress,
+} from "@shared/board-queue";
 import { withBoardOperationLocks } from "./board-operation-lock";
 import { getTournamentLeaguePoints } from "./league-points";
 import { getMainKnockoutQualifierCount } from "@shared/main-knockout-eligibility";
@@ -767,6 +771,15 @@ async function promoteGroupToKnockout(params: PromoteGroupParams) {
       if ((km as any).boardNumber) {
         boardsToNotify.add((km as any).boardNumber);
       }
+    }
+    // Always notify all boards when the entire group stage completes so waiting tablets
+    // immediately transition into their unlocked knockout queues without a manual refresh.
+    if (allGroupsDone) {
+      const boardCount = getTournamentBoardCount(groupsList, settings, updatedKnockouts);
+      for (let bn = 1; bn <= boardCount; bn++) {
+        boardsToNotify.add(bn);
+      }
+      emitTournamentUpdate(tournamentId, shareToken);
     }
     Array.from(boardsToNotify).forEach(bn => {
       emitBoardMatchUpdate(tournamentId, bn, { type: 'knockout_update' });
@@ -2766,6 +2779,18 @@ export async function registerRoutes(
 
             if (
               currentMatch.stage !== 'GROUP' &&
+              !areAllGroupMatchesComplete(currentMatches as any)
+            ) {
+              return {
+                error: {
+                  status: 409,
+                  message: "All group-stage matches must be completed before assigning knockout matches",
+                },
+              };
+            }
+
+            if (
+              currentMatch.stage !== 'GROUP' &&
               hasIncompleteKnockoutFeeders(currentMatch as any, currentMatches as any)
             ) {
               return {
@@ -2840,19 +2865,25 @@ export async function registerRoutes(
     if (!tournament || !(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) return res.status(401).json({ message: "Unauthorized" });
     
     const input = api.matches.update.input.parse(req.body);
-    if (
-      match.stage === 'KNOCKOUT' &&
-      match.roundKey === 'F' &&
-      input.scoreA + input.scoreB > 0 &&
-      isMainFinalBlockedByBronze(
-        await storage.getMatchesByTournamentId(match.tournamentId) as any,
-        !!(tournament.settings as any)?.enableBronzeMedalMatch,
-      )
-    ) {
-      return res.status(409).json({ message: "Complete the Bronze Medal Match before recording the Main Final" });
-    }
-    
     const isReset = input.scoreA === 0 && input.scoreB === 0;
+    if (match.stage !== 'GROUP' && !isReset && !tournament.isLegacy) {
+      const allTournamentMatches = await storage.getMatchesByTournamentId(match.tournamentId);
+      if (!areAllGroupMatchesComplete(allTournamentMatches as any)) {
+        return res.status(409).json({
+          message: "All group-stage matches must be completed before recording knockout results",
+        });
+      }
+      if (
+        match.stage === 'KNOCKOUT' &&
+        match.roundKey === 'F' &&
+        isMainFinalBlockedByBronze(
+          allTournamentMatches as any,
+          !!(tournament.settings as any)?.enableBronzeMedalMatch,
+        )
+      ) {
+        return res.status(409).json({ message: "Complete the Bronze Medal Match before recording the Main Final" });
+      }
+    }
 
     let winnerId: number | null = null;
     if (!isReset) {
@@ -3320,21 +3351,24 @@ export async function registerRoutes(
           : [];
       }
 
+      const groupStageProgress = getGroupStageProgress(allMatches as any);
       const bronzeBlocksMainFinal = isMainFinalBlockedByBronze(
         allMatches as any,
         !!boardSettings.enableBronzeMedalMatch,
       );
-      const knockoutBoardMatches = allMatches.filter(
-        match =>
-          match.stage !== 'GROUP' &&
-          !(
-            match.stage === 'KNOCKOUT' &&
-            match.roundKey === 'F' &&
-            match.status === 'PENDING' &&
-            bronzeBlocksMainFinal
-          ) &&
-          getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
-      );
+      const knockoutBoardMatches = groupStageProgress.isComplete
+        ? allMatches.filter(
+            match =>
+              match.stage !== 'GROUP' &&
+              !(
+                match.stage === 'KNOCKOUT' &&
+                match.roundKey === 'F' &&
+                match.status === 'PENDING' &&
+                bronzeBlocksMainFinal
+              ) &&
+              getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
+          )
+        : [];
       const totalBoards = getTournamentBoardCount(sortedGroups, boardSettings, allMatches);
 
       const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches]
@@ -3391,6 +3425,7 @@ export async function registerRoutes(
         group,
         boardNumber,
         totalBoards,
+        groupStageProgress,
         players: boardPlayers,
         matches: boardMatches,
         accessToken: req.cookies?.boardAccessToken,
@@ -3420,6 +3455,15 @@ export async function registerRoutes(
         }
         if (!match.playerAId || !match.playerBId) {
           return { error: { status: 400, message: "Both players must be determined before starting the match" } };
+        }
+
+        if (match.stage !== 'GROUP' && !areAllGroupMatchesComplete(allMatches as any)) {
+          return {
+            error: {
+              status: 409,
+              message: "All group-stage matches must be completed before starting knockout matches",
+            },
+          };
         }
 
         const settings = (tournament?.settings || {}) as TournamentSettings;
@@ -3581,15 +3625,23 @@ export async function registerRoutes(
       }
 
       const scoreTournament = await storage.getTournament(tournamentId);
-      if (
-        match.stage === 'KNOCKOUT' &&
-        match.roundKey === 'F' &&
-        isMainFinalBlockedByBronze(
-          await storage.getMatchesByTournamentId(tournamentId) as any,
-          !!(scoreTournament?.settings as any)?.enableBronzeMedalMatch,
-        )
-      ) {
-        return res.status(409).json({ message: "Complete the Bronze Medal Match before scoring the Main Final" });
+      if (match.stage !== 'GROUP') {
+        const allScoreMatches = await storage.getMatchesByTournamentId(tournamentId);
+        if (!areAllGroupMatchesComplete(allScoreMatches as any)) {
+          return res.status(409).json({
+            message: "All group-stage matches must be completed before scoring knockout matches",
+          });
+        }
+        if (
+          match.stage === 'KNOCKOUT' &&
+          match.roundKey === 'F' &&
+          isMainFinalBlockedByBronze(
+            allScoreMatches as any,
+            !!(scoreTournament?.settings as any)?.enableBronzeMedalMatch,
+          )
+        ) {
+          return res.status(409).json({ message: "Complete the Bronze Medal Match before scoring the Main Final" });
+        }
       }
 
       const { scoreA, scoreB } = req.body;
@@ -3894,11 +3946,14 @@ export async function registerRoutes(
         match.stage === 'GROUP' &&
         getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, settings) === boardNum,
     );
-    const knockoutBoardMatches = allMatches.filter(
-      match =>
-        match.stage !== 'GROUP' &&
-        getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, settings) === boardNum,
-    );
+    const groupStageProgress = getGroupStageProgress(allMatches as any);
+    const knockoutBoardMatches = groupStageProgress.isComplete
+      ? allMatches.filter(
+          match =>
+            match.stage !== 'GROUP' &&
+            getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, settings) === boardNum,
+        )
+      : [];
     const boardMatches = [...groupMatches, ...knockoutBoardMatches];
 
     const boardGroupIds = new Set(boardGroups.map(boardGroup => boardGroup.id));
@@ -3921,6 +3976,7 @@ export async function registerRoutes(
       group,
       boardNumber: boardNum,
       totalBoards,
+      groupStageProgress,
       players: boardPlayers,
       matches: boardMatches,
     });
