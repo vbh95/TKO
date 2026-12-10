@@ -17,6 +17,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
+import { selectBoardPendingQueue } from "@shared/board-queue";
 
 interface LiveScoring {
   matchId: number;
@@ -172,8 +173,15 @@ export default function BoardView() {
     return 0;
   });
 
+  const isBoardRotation = (tournament.settings as any)?.groupScheduleMode === "board_rotation" &&
+    Number.isInteger((tournament.settings as any)?.numberOfBoards) &&
+    ((tournament.settings as any)?.numberOfBoards || 0) > 0;
   const currentMatch = matches.find(m => m.status === 'IN_PROGRESS');
-  const nextPending = matches.find(m => m.status === 'PENDING');
+  const { nextUpMatch: nextPending } = selectBoardPendingQueue(matches, {
+    boardNumber: boardNum,
+    naturalGroupId: group?.id ?? null,
+    isBoardRotation,
+  });
   const currentMatchIsBronze = currentMatch?.roundKey === 'BRONZE';
   const nextPendingIsBronze = nextPending?.roundKey === 'BRONZE';
 

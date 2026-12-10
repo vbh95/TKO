@@ -33,6 +33,7 @@ import { useSocket } from "@/hooks/use-socket";
 import { useToast } from "@/hooks/use-toast";
 import { subscribeToScorerUpdates } from "@/lib/scorer-updates";
 import { isConsolationRound, isThirdFourthPlaceRound } from "@shared/third-fourth-place-bracket";
+import { selectBoardPendingQueue } from "@shared/board-queue";
 
 interface BoardData {
   tournament: {
@@ -1299,31 +1300,19 @@ export default function ScorerPage() {
 
   const completedMatches = matches.filter(m => m.status === 'COMPLETED');
   const allPendingMatches = matches.filter(m => m.status === 'PENDING' && m.playerAId && m.playerBId);
-
-  const adminAssigned = allPendingMatches
-    .filter(m => typeof m.boardNumber === 'number' && m.boardNumber === boardNumber)
-    .sort((a, b) => a.order - b.order);
-
   const naturalGroupId = group?.id ?? null;
-  const naturalGroupQueue = naturalGroupId
-    ? allPendingMatches
-        .filter(m => m.groupId === naturalGroupId && (m.boardNumber === null || m.boardNumber === boardNumber))
-        .sort((a, b) => a.order - b.order)
-    : [];
+  const isBoardRotation = (tournament.settings as any)?.groupScheduleMode === "board_rotation" &&
+    Number.isInteger((tournament.settings as any)?.numberOfBoards) &&
+    ((tournament.settings as any)?.numberOfBoards || 0) > 0;
 
-  const nextUpMatch = adminAssigned[0] || naturalGroupQueue[0] || null;
+  const { nextUpMatch, upcomingMatches } = selectBoardPendingQueue(matches, {
+    boardNumber,
+    naturalGroupId,
+    isBoardRotation,
+  });
 
   const waitingMatches = matches.filter(m => m.status === 'PENDING' && (!m.playerAId || !m.playerBId));
   const inProgressMatch = matches.find(m => m.status === 'IN_PROGRESS');
-
-  const isTPContext =
-    (inProgressMatch ? isTPMatch(inProgressMatch) : false) ||
-    (nextUpMatch ? isTPMatch(nextUpMatch) : false);
-
-  const upcomingMatches = [
-    ...naturalGroupQueue.filter(m => m !== nextUpMatch),
-    ...adminAssigned.filter(m => m !== nextUpMatch && !naturalGroupQueue.includes(m)),
-  ];
 
 
   const handleTapMatch = (matchId: number) => {

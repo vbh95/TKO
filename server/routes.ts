@@ -3339,15 +3339,30 @@ export async function registerRoutes(
 
       const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches]
         .map(match => {
-          if (match.stage === 'GROUP' || match.boardNumber != null) return match;
+          if (match.stage === 'GROUP') {
+            const isManualBoardOverride =
+              !isBoardRotation &&
+              group.id !== 0 &&
+              match.groupId !== group.id &&
+              match.boardNumber === boardNumber;
+            return { ...match, isManualBoardOverride };
+          }
+          const defaultBoard = getDefaultMatchBoardNumber(
+            match,
+            allMatches,
+            sortedGroups.length,
+            boardSettings,
+          );
+          const effectiveBoard = match.boardNumber ?? getEffectiveMatchBoardNumber(
+            match,
+            allMatches,
+            sortedGroups,
+            boardSettings,
+          );
           return {
             ...match,
-            boardNumber: getEffectiveMatchBoardNumber(
-              match,
-              allMatches,
-              sortedGroups,
-              boardSettings,
-            ),
+            boardNumber: effectiveBoard,
+            isManualBoardOverride: match.boardNumber != null && match.boardNumber !== defaultBoard,
           };
         });
 

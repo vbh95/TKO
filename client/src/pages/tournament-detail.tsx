@@ -16,6 +16,7 @@ import {
   isByePlayer,
   validateAttendanceForStart,
 } from "@shared/bye-utils";
+import { selectBoardPendingQueue } from "@shared/board-queue";
 import { LayoutShell } from "@/components/layout-shell";
 import { MatchScoreInput } from "@/components/match-score-input";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -1582,14 +1583,13 @@ export default function TournamentDetail() {
       getCurrentBoardNumber(m) === boardNum
     ) || null;
     const nextMatch = !activeMatch
-      ? (matchesByOrder.find((m: any) => {
-          if (m.status !== 'PENDING' || !m.playerAId || !m.playerBId) return false;
-          if (getCurrentBoardNumber(m) !== boardNum) return false;
-          if (String(m.roundKey).startsWith('TP_') && !firstWaveR16Done) return false;
-          return true;
-        })
-        || matchesByOrder.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId && m.groupId === group.id && !m.boardNumber)
-        || null)
+      ? selectBoardPendingQueue(matchesByOrder, {
+          boardNumber: boardNum,
+          naturalGroupId: group.id,
+          isBoardRotation: validBoardRotation,
+          getEffectiveBoard: getCurrentBoardNumber,
+          isAllowed: (m: any) => !(String(m.roundKey).startsWith('TP_') && !firstWaveR16Done),
+        }).nextUpMatch
       : null;
     return { boardNum, group, activeMatch, isLive: !!activeMatch, nextMatch };
   });
