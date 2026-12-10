@@ -48,8 +48,24 @@ export function getTournamentBoardCount(
     return groups.length;
   }
 
+  if (
+    settings.groupScheduleMode === "board_rotation" &&
+    Number.isInteger(settings.numberOfBoards) &&
+    (settings.numberOfBoards || 0) > 0
+  ) {
+    return settings.numberOfBoards || 1;
+  }
+
   if (Number.isInteger(settings.numBoards) && (settings.numBoards || 0) > 0) {
     return settings.numBoards || 1;
+  }
+
+  if (Number.isInteger(settings.groupCount) && (settings.groupCount || 0) > 0) {
+    return settings.groupCount || 1;
+  }
+
+  if (Number.isInteger(settings.numberOfBoards) && (settings.numberOfBoards || 0) > 0) {
+    return settings.numberOfBoards || 1;
   }
 
   const matchesPerRound = new Map<string, number>();

@@ -610,12 +610,30 @@ export default function ScorerPage() {
       const res = await fetch('/api/scorer/board-data', { credentials: 'include' });
       if (!res.ok) {
         if (res.status === 401) throw new Error("Not paired. Please scan the QR code to pair this device.");
-        throw new Error("Failed to fetch board data");
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || "Failed to fetch board data");
       }
       return res.json();
     },
     refetchInterval: 10000,
   });
+
+  useEffect(() => {
+    const handleWakeOrReconnect = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (data?.accessToken) {
+        joinScorer(data.accessToken);
+        joinBoard(tournamentId, boardNumber);
+      }
+      refetch();
+    };
+    document.addEventListener('visibilitychange', handleWakeOrReconnect);
+    window.addEventListener('online', handleWakeOrReconnect);
+    return () => {
+      document.removeEventListener('visibilitychange', handleWakeOrReconnect);
+      window.removeEventListener('online', handleWakeOrReconnect);
+    };
+  }, [data?.accessToken, tournamentId, boardNumber, joinScorer, joinBoard, refetch]);
 
   useEffect(() => {
     if (data?.accessToken) {
@@ -2818,7 +2836,34 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {!inProgressMatch && !nextUpMatch && !groupStageProgress.isComplete && (
+        {tournament.status === 'NOT_STARTED' && (
+          <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-tournament-start">
+            <CardContent className="py-12 text-center space-y-3">
+              <div className="w-14 h-14 rounded-full bg-primary/10 text-primary flex items-center justify-center mx-auto">
+                <Target className="w-7 h-7" />
+              </div>
+              <div className="flex items-center justify-center gap-2">
+                <Badge variant="outline" className="text-xs">Board {data.boardNumber}</Badge>
+                <Badge
+                  variant="outline"
+                  className={isConnected ? "text-xs text-green-600 border-green-300 gap-1" : "text-xs text-amber-600 border-amber-300 gap-1"}
+                  data-testid="badge-prestart-connection"
+                >
+                  {isConnected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+                  {isConnected ? "Connected" : "Reconnecting..."}
+                </Badge>
+              </div>
+              <h2 className="text-xl font-bold" data-testid="text-waiting-tournament-start">
+                Waiting for tournament to start
+              </h2>
+              <p className="text-muted-foreground max-w-sm mx-auto">
+                Matches will appear automatically once the organiser starts the tournament.
+              </p>
+            </CardContent>
+          </Card>
+        )}
+
+        {tournament.status !== 'NOT_STARTED' && !inProgressMatch && !nextUpMatch && !groupStageProgress.isComplete && (
           <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-group-stage">
             <CardContent className="py-12 text-center space-y-2">
               <Loader2 className="w-12 h-12 text-primary mx-auto mb-3 animate-spin" />
@@ -2835,7 +2880,7 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {!inProgressMatch && !nextUpMatch && groupStageProgress.isComplete && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
+        {tournament.status !== 'NOT_STARTED' && !inProgressMatch && !nextUpMatch && groupStageProgress.isComplete && (allPendingMatches.length > 0 || waitingMatches.length > 0) && (
           <Card className="border-2 border-primary/30 border-dashed" data-testid="card-waiting-for-assignment">
             <CardContent className="py-12 text-center">
               <Loader2 className="w-12 h-12 text-primary mx-auto mb-4 animate-spin" />
@@ -2845,7 +2890,7 @@ export default function ScorerPage() {
           </Card>
         )}
 
-        {groupStageProgress.isComplete && allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
+        {tournament.status !== 'NOT_STARTED' && groupStageProgress.isComplete && allPendingMatches.length === 0 && waitingMatches.length === 0 && !inProgressMatch && !nextUpMatch && (
           <Card className="border-2 border-dashed" data-testid="card-all-done">
             <CardContent className="py-12 text-center">
               <Trophy className="w-12 h-12 text-yellow-500 mx-auto mb-4" />

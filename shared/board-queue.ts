@@ -67,6 +67,62 @@ export function areAllGroupMatchesComplete(matches: readonly BoardQueueMatch[]):
   return getGroupStageProgress(matches).isComplete;
 }
 
+export function getConfiguredTournamentBoardCount(
+  tournamentType: string | undefined,
+  rawSettings: Record<string, any> | undefined,
+  groupsCount: number = 0,
+  matches: ReadonlyArray<{ stage: string; roundKey: string }> = [],
+): number {
+  const settings = rawSettings || {};
+  const isBoardRotation =
+    settings.groupScheduleMode === "board_rotation" &&
+    Number.isInteger(settings.numberOfBoards) &&
+    settings.numberOfBoards > 0;
+
+  if (groupsCount > 0) {
+    if (isBoardRotation && groupsCount === settings.numberOfBoards * 2) {
+      return settings.numberOfBoards;
+    }
+    return groupsCount;
+  }
+
+  if (isBoardRotation) {
+    return settings.numberOfBoards;
+  }
+
+  if (
+    (tournamentType === "MULTI_STAGE" || tournamentType === "ROUND_ROBIN") &&
+    Number.isInteger(settings.groupCount) &&
+    settings.groupCount > 0
+  ) {
+    return settings.groupCount;
+  }
+
+  if (Number.isInteger(settings.numBoards) && settings.numBoards > 0) {
+    return settings.numBoards;
+  }
+
+  if (Number.isInteger(settings.numberOfBoards) && settings.numberOfBoards > 0) {
+    return settings.numberOfBoards;
+  }
+
+  if (Number.isInteger(settings.groupCount) && settings.groupCount > 0) {
+    return settings.groupCount;
+  }
+
+  const matchesPerRound = new Map<string, number>();
+  for (const match of matches) {
+    if (match.stage === "GROUP") continue;
+    const key = `${match.stage}:${match.roundKey}`;
+    matchesPerRound.set(key, (matchesPerRound.get(key) || 0) + 1);
+  }
+  let inferredBoardCount = 1;
+  matchesPerRound.forEach(roundMatchCount => {
+    inferredBoardCount = Math.max(inferredBoardCount, roundMatchCount);
+  });
+  return inferredBoardCount;
+}
+
 function compareByOrder(a: BoardQueueMatch, b: BoardQueueMatch): number {
   const orderDiff = (a.order ?? 0) - (b.order ?? 0);
   return orderDiff !== 0 ? orderDiff : a.id - b.id;

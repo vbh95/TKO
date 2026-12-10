@@ -16,7 +16,7 @@ import {
   isByePlayer,
   validateAttendanceForStart,
 } from "@shared/bye-utils";
-import { getGroupStageProgress, selectBoardPendingQueue } from "@shared/board-queue";
+import { getConfiguredTournamentBoardCount, getGroupStageProgress, selectBoardPendingQueue } from "@shared/board-queue";
 import { LayoutShell } from "@/components/layout-shell";
 import { MatchScoreInput } from "@/components/match-score-input";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -3485,6 +3485,21 @@ function BoardSessionsDialog({ open, onOpenChange, tournament, groups, matches, 
   const sortedGroups = [...groups].sort((a: any, b: any) => a.name.localeCompare(b.name));
   const [overlaySettingsBoard, setOverlaySettingsBoard] = useState<number | null>(null);
 
+  const tSettings = (tournament.settings as any) || {};
+  const isPreStart = tournament.status === 'NOT_STARTED';
+  const isBoardRotation =
+    tSettings.groupScheduleMode === 'board_rotation' &&
+    Number.isInteger(tSettings.numberOfBoards) &&
+    tSettings.numberOfBoards > 0;
+  const boardCount = getConfiguredTournamentBoardCount(
+    tournament.type,
+    tSettings,
+    sortedGroups.length,
+    matches,
+  );
+  const boardNumbers = Array.from({ length: boardCount }, (_, i) => i + 1);
+  const removedBoardSessions = boardSessions.filter((s: any) => s.boardNumber > boardCount);
+
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
@@ -3495,341 +3510,223 @@ function BoardSessionsDialog({ open, onOpenChange, tournament, groups, matches, 
             Tablet Scoring
           </DialogTitle>
           <DialogDescription>
-            Create scorer tablet sessions for each board. Scan the QR code on a tablet to pair it as a scorer.
+            {isPreStart
+              ? "Pre-start setup: pair tablets and configure OBS overlays now. Matches will appear automatically once you start the tournament."
+              : "Create scorer tablet sessions for each board. Scan the QR code on a tablet to pair it as a scorer."}
           </DialogDescription>
         </DialogHeader>
 
-        {groups.length === 0 ? (() => {
-          const koRoundLabels: Record<string, string> = { QF: 'Quarter Final', SF: 'Semi Final', BRONZE: 'Bronze Medal Match', F: 'Final', GF: 'Grand Final', R64: 'R64', R32: 'R32', R16: 'R16' };
-          const knockoutMatches = [...matches].filter((m: any) => !m.groupId).sort((a: any, b: any) => a.order - b.order);
-          const roundOrder: string[] = [];
-          knockoutMatches.forEach((m: any) => { if (!roundOrder.includes(m.roundKey)) roundOrder.push(m.roundKey); });
-          const currentRoundKey = roundOrder.find(rk => knockoutMatches.filter((m: any) => m.roundKey === rk).some((m: any) => m.status !== 'COMPLETED')) || roundOrder[0];
-          const currentRoundMatches = knockoutMatches.filter((m: any) => m.roundKey === currentRoundKey);
-          const roundLabel = currentRoundKey ? (koRoundLabels[currentRoundKey] || currentRoundKey) : '';
-
-          if (currentRoundMatches.length === 0) {
-            return (
-              <div className="text-center py-6">
-                <p className="text-sm text-muted-foreground">No matches found. Start the tournament to generate boards.</p>
-              </div>
-            );
-          }
-
-          const configuredBoards: number = (tournament.settings as any)?.numBoards || currentRoundMatches.length;
-
-          return (
-            <div className="space-y-4">
-              <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wider">
-                Current Round: {roundLabel}
-              </p>
-              {Array.from({ length: configuredBoards }, (_, i) => i + 1).map((boardNumber: number) => {
-                // Per-round modular: board N owns matches at positions N-1, N-1+numBoards, …
-                const boardRoundMatches = currentRoundMatches.filter((_m: any, i: number) => (i % configuredBoards) + 1 === boardNumber);
-                const match = boardRoundMatches.find((m: any) => m.status === 'IN_PROGRESS')
-                  || boardRoundMatches.find((m: any) => m.playerAId && m.playerBId)
-                  || boardRoundMatches[0]
-                  || null;
-                const session = boardSessions.find((s: any) => s.boardNumber === boardNumber);
-                const isPaired = session?.pairedAt != null;
-                const pairUrl = session ? `${window.location.origin}/pair?token=${session.pairingToken}` : null;
-                const playerAName = match?.playerA?.name || 'TBD';
-                const playerBName = match?.playerB?.name || 'TBD';
-                const overlayUrl = match ? `${window.location.origin}/overlay/${match.id}` : null;
-
-                return (
-                  <div key={boardNumber} className="border rounded-xl p-4 space-y-3" data-testid={`device-board-${boardNumber}`}>
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <h3 className="font-bold text-sm">Board {boardNumber}</h3>
-                        <p className="text-xs text-muted-foreground">{playerAName} vs {playerBName}</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {isPaired && boardStatuses[boardNumber] && (
-                          <Badge variant="outline" className="text-xs text-green-600 border-green-300 gap-1">
-                            <Wifi className="w-3 h-3" /> Online
-                          </Badge>
-                        )}
-                        {isPaired && !boardStatuses[boardNumber] && (
-                          <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 gap-1">
-                            <WifiOff className="w-3 h-3" /> Paired
-                          </Badge>
-                        )}
-                        <Badge variant="outline" className="text-xs">
-                          <Target className="w-3 h-3 mr-1" />
-                          Board {boardNumber}
-                        </Badge>
-                      </div>
-                    </div>
-
-                    {session && pairUrl ? (
-                      <div className="space-y-3">
-                        <div className="flex justify-center bg-white rounded-lg p-4">
-                          <QRCodeSVG value={pairUrl} size={160} level="M" />
-                        </div>
-                        <p className="text-xs text-center text-muted-foreground">
-                          {isPaired ? "Tablet is paired. Scan again to re-pair a new device." : "Scan this QR code on the scorer tablet to pair it."}
-                        </p>
-                        <div className="flex gap-2">
-                          <Input readOnly value={pairUrl} className="text-xs h-8" data-testid={`input-pair-url-${boardNumber}`} />
-                          <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                            onClick={() => { navigator.clipboard.writeText(pairUrl); toast({ title: `Pairing link copied!` }); }}
-                            data-testid={`button-copy-pair-${boardNumber}`}
-                          >
-                            <Copy className="w-3 h-3" />
-                          </Button>
-                          <Button size="icon" variant="outline" className="h-8 w-8 shrink-0 text-destructive"
-                            onClick={() => deleteSession.mutate(session.id)}
-                            data-testid={`button-delete-session-${boardNumber}`}
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <Button className="w-full" variant="outline"
-                        onClick={() => createSession.mutate(boardNumber)}
-                        disabled={createSession.isPending}
-                        data-testid={`button-create-scorer-${boardNumber}`}
-                      >
-                        {createSession.isPending ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <QrCode className="w-4 h-4 mr-2" />}
-                        Create Scorer Tablet for Board {boardNumber}
-                      </Button>
-                    )}
-
-                    {overlayUrl && (
-                      <div className="pt-2 border-t">
-                        <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                          <Radio className="w-3 h-3" /> OBS Overlay
-                        </p>
-                        <div className="flex gap-2">
-                          <Input readOnly value={overlayUrl} className="text-xs h-8" data-testid={`input-overlay-url-${boardNumber}`} />
-                          <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                            onClick={() => { navigator.clipboard.writeText(overlayUrl); toast({ title: "OBS URL copied!", description: "Paste this into OBS as a Browser Source." }); }}
-                            data-testid={`button-copy-overlay-${boardNumber}`}
-                          >
-                            <Copy className="w-3 h-3" />
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                    <div className="pt-2 border-t">
-                      <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                        <Monitor className="w-3 h-3" /> Post Match Card
-                      </p>
-                      <div className="flex gap-2">
-                        <Input readOnly value={`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`} className="text-xs h-8" data-testid={`input-post-match-url-${boardNumber}`} />
-                        <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                          onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`); toast({ title: "Post Match URL copied!", description: "Paste into OBS as a Browser Source." }); }}
-                          data-testid={`button-copy-post-match-${boardNumber}`}
-                        >
-                          <Copy className="w-3 h-3" />
-                        </Button>
-                        <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                          onClick={() => setOverlaySettingsBoard(boardNumber)}
-                          data-testid={`button-post-match-settings-${boardNumber}`}
-                        >
-                          <Settings className="w-3 h-3" />
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+        {removedBoardSessions.length > 0 && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-3 space-y-2" data-testid="alert-removed-board-sessions">
+            <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
+              {removedBoardSessions.length} paired session{removedBoardSessions.length === 1 ? "" : "s"} belong to board numbers above your current {boardCount}-board configuration and will not receive matches:
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {removedBoardSessions.map((s: any) => (
+                <div key={s.id} className="flex items-center gap-1.5 text-xs bg-background/80 border rounded px-2 py-1">
+                  <span>Board {s.boardNumber}</span>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-5 w-5 text-destructive"
+                    onClick={() => deleteSession.mutate(s.id)}
+                    data-testid={`button-delete-removed-session-${s.boardNumber}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </Button>
+                </div>
+              ))}
             </div>
-          );
-        })() : (() => {
-          const tSettings = (tournament.settings as any) || {};
-          const isBoardRotation = tSettings.groupScheduleMode === 'board_rotation';
-          const numBoardsForRotation: number = tSettings.numberOfBoards || Math.floor(sortedGroups.length / 2);
-          const boardCount = isBoardRotation ? numBoardsForRotation : sortedGroups.length;
-          const boardNumbers = Array.from({ length: boardCount }, (_, i) => i + 1);
-          return (
-          <div className="space-y-4">
-            {boardNumbers.map((boardNumber: number) => {
-              const session = boardSessions.find((s: any) => s.boardNumber === boardNumber);
-              const isPaired = session?.pairedAt != null;
-              const pairUrl = session ? `${window.location.origin}/pair?token=${session.pairingToken}` : null;
-              const spectatorUrl = tournament.shareEnabled && tournament.shareToken
-                ? `${window.location.origin}/public/t/${tournament.shareToken}/board/${boardNumber}`
-                : null;
+          </div>
+        )}
 
-              let boardSubtitle: string;
-              let overlayMatch: any;
-              if (isBoardRotation) {
-                const groupA = sortedGroups[(boardNumber - 1) * 2];
-                const groupB = sortedGroups[(boardNumber - 1) * 2 + 1];
-                boardSubtitle = [groupA?.name, groupB?.name].filter(Boolean).join(' & ');
-                const boardGroupMatches = matches.filter((m: any) => m.boardNumber === boardNumber && m.groupId);
-                const knockoutMatchesOnBoard = matches.filter((m: any) => !m.groupId && m.boardNumber === boardNumber);
-                overlayMatch =
-                  boardGroupMatches.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  boardGroupMatches.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  null;
+        <div className="space-y-4">
+          {boardNumbers.map((boardNumber: number) => {
+            const session = boardSessions.find((s: any) => s.boardNumber === boardNumber);
+            const isPaired = session?.pairedAt != null;
+            const pairUrl = session ? `${window.location.origin}/pair?token=${session.pairingToken}` : null;
+            const spectatorUrl = tournament.shareEnabled && tournament.shareToken
+              ? `${window.location.origin}/public/t/${tournament.shareToken}/board/${boardNumber}`
+              : null;
+
+            let boardSubtitle = '';
+            if (isPreStart) {
+              if (tournament.type === 'MULTI_STAGE' || tournament.type === 'ROUND_ROBIN') {
+                if (isBoardRotation) {
+                  const letterA = String.fromCharCode(65 + (boardNumber - 1) * 2);
+                  const letterB = String.fromCharCode(65 + (boardNumber - 1) * 2 + 1);
+                  boardSubtitle = `Groups ${letterA} & ${letterB} · Pre-start setup`;
+                } else {
+                  const letter = String.fromCharCode(65 + (boardNumber - 1));
+                  boardSubtitle = `Group ${letter} · Pre-start setup`;
+                }
               } else {
-                const group = sortedGroups[boardNumber - 1];
-                boardSubtitle = group?.name || '';
-                const groupMatches = matches.filter((m: any) => m.groupId === group?.id);
-                const knockoutMatchesOnBoard = matches.filter((m: any) => !m.groupId && m.boardNumber === boardNumber);
-                overlayMatch =
-                  groupMatches.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  groupMatches.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'IN_PROGRESS') ||
-                  knockoutMatchesOnBoard.find((m: any) => m.status === 'PENDING' && m.playerAId && m.playerBId) ||
-                  null;
+                boardSubtitle = 'Pre-start setup';
               }
-              const overlayUrl = overlayMatch ? `${window.location.origin}/overlay/${overlayMatch.id}` : null;
+            } else if (sortedGroups.length === 0) {
+              const knockoutMatches = [...matches].filter((m: any) => !m.groupId).sort((a: any, b: any) => a.order - b.order);
+              const roundOrder: string[] = [];
+              knockoutMatches.forEach((m: any) => { if (!roundOrder.includes(m.roundKey)) roundOrder.push(m.roundKey); });
+              const currentRoundKey = roundOrder.find(rk => knockoutMatches.filter((m: any) => m.roundKey === rk).some((m: any) => m.status !== 'COMPLETED')) || roundOrder[0];
+              const currentRoundMatches = knockoutMatches.filter((m: any) => m.roundKey === currentRoundKey);
+              const boardRoundMatches = currentRoundMatches.filter((_m: any, i: number) => (i % boardCount) + 1 === boardNumber);
+              const match = boardRoundMatches.find((m: any) => m.status === 'IN_PROGRESS')
+                || boardRoundMatches.find((m: any) => m.playerAId && m.playerBId)
+                || boardRoundMatches[0]
+                || null;
+              boardSubtitle = match ? `${match.playerA?.name || 'TBD'} vs ${match.playerB?.name || 'TBD'}` : `Board ${boardNumber}`;
+            } else if (isBoardRotation) {
+              const groupA = sortedGroups[(boardNumber - 1) * 2];
+              const groupB = sortedGroups[(boardNumber - 1) * 2 + 1];
+              boardSubtitle = [groupA?.name, groupB?.name].filter(Boolean).join(' & ');
+            } else {
+              const group = sortedGroups[boardNumber - 1];
+              boardSubtitle = group?.name || '';
+            }
 
-              return (
-                <div key={boardNumber} className="border rounded-xl p-4 space-y-3" data-testid={`device-board-${boardNumber}`}>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h3 className="font-bold text-sm">Board {boardNumber}</h3>
-                      <p className="text-xs text-muted-foreground">{boardSubtitle}</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {isPaired && boardStatuses[boardNumber] && (
-                        <Badge variant="outline" className="text-xs text-green-600 border-green-300 gap-1">
-                          <Wifi className="w-3 h-3" /> Online
-                        </Badge>
-                      )}
-                      {isPaired && !boardStatuses[boardNumber] && (
-                        <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 gap-1">
-                          <WifiOff className="w-3 h-3" /> Paired
-                        </Badge>
-                      )}
-                      <Badge variant="outline" className="text-xs">
-                        <Target className="w-3 h-3 mr-1" />
-                        Board {boardNumber}
+            // Board-stable OBS Live Overlay URL: works immediately before start and automatically tracks live matches on this board.
+            const overlayUrl = `${window.location.origin}/overlay/board/${tournament.id}/${boardNumber}`;
+
+            return (
+              <div key={boardNumber} className="border rounded-xl p-4 space-y-3" data-testid={`device-board-${boardNumber}`}>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="font-bold text-sm">Board {boardNumber}</h3>
+                    <p className="text-xs text-muted-foreground">{boardSubtitle}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {isPaired && boardStatuses[boardNumber] && (
+                      <Badge variant="outline" className="text-xs text-green-600 border-green-300 gap-1">
+                        <Wifi className="w-3 h-3" /> Online
                       </Badge>
-                    </div>
-                  </div>
-
-                  {session && pairUrl ? (
-                    <div className="space-y-3">
-                      <div className="flex justify-center bg-white rounded-lg p-4">
-                        <QRCodeSVG value={pairUrl} size={160} level="M" />
-                      </div>
-                      <p className="text-xs text-center text-muted-foreground">
-                        {isPaired ? "Tablet is paired. Scan again to re-pair a new device." : "Scan this QR code on the scorer tablet to pair it."}
-                      </p>
-                      <div className="flex gap-2">
-                        <Input readOnly value={pairUrl} className="text-xs h-8" data-testid={`input-pair-url-${boardNumber}`} />
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          className="h-8 w-8 shrink-0"
-                          onClick={() => {
-                            navigator.clipboard.writeText(pairUrl);
-                            toast({ title: `Pairing link copied!` });
-                          }}
-                          data-testid={`button-copy-pair-${boardNumber}`}
-                        >
-                          <Copy className="w-3 h-3" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          className="h-8 w-8 shrink-0 text-destructive"
-                          onClick={() => deleteSession.mutate(session.id)}
-                          data-testid={`button-delete-session-${boardNumber}`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </Button>
-                      </div>
-
-                      {spectatorUrl && (
-                        <div className="pt-2 border-t">
-                          <p className="text-xs text-muted-foreground mb-1">Spectator view (read-only):</p>
-                          <div className="flex gap-2">
-                            <Input readOnly value={spectatorUrl} className="text-xs h-8" data-testid={`input-spectator-url-${boardNumber}`} />
-                            <Button
-                              size="icon"
-                              variant="outline"
-                              className="h-8 w-8 shrink-0"
-                              onClick={() => {
-                                navigator.clipboard.writeText(spectatorUrl);
-                                toast({ title: `Spectator link copied!` });
-                              }}
-                              data-testid={`button-copy-spectator-${boardNumber}`}
-                            >
-                              <Copy className="w-3 h-3" />
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-
-                    </div>
-                  ) : (
-                    <Button
-                      className="w-full"
-                      variant="outline"
-                      onClick={() => createSession.mutate(boardNumber)}
-                      disabled={createSession.isPending}
-                      data-testid={`button-create-scorer-${boardNumber}`}
-                    >
-                      {createSession.isPending ? (
-                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                      ) : (
-                        <QrCode className="w-4 h-4 mr-2" />
-                      )}
-                      Create Scorer Tablet for Board {boardNumber}
-                    </Button>
-                  )}
-
-                  <div className="pt-2 border-t">
-                    <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                      <Radio className="w-3 h-3" /> OBS Overlay
-                    </p>
-                    {overlayUrl ? (
-                      <div className="flex gap-2">
-                        <Input readOnly value={overlayUrl} className="text-xs h-8" data-testid={`input-overlay-url-${boardNumber}`} />
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          className="h-8 w-8 shrink-0"
-                          onClick={() => {
-                            navigator.clipboard.writeText(overlayUrl);
-                            toast({ title: "OBS URL copied!", description: "Paste this into OBS as a Browser Source." });
-                          }}
-                          data-testid={`button-copy-overlay-${boardNumber}`}
-                        >
-                          <Copy className="w-3 h-3" />
-                        </Button>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground/60 italic">No active match on this board yet</p>
                     )}
+                    {isPaired && !boardStatuses[boardNumber] && (
+                      <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 gap-1">
+                        <WifiOff className="w-3 h-3" /> Paired
+                      </Badge>
+                    )}
+                    <Badge variant="outline" className="text-xs">
+                      <Target className="w-3 h-3 mr-1" />
+                      Board {boardNumber}
+                    </Badge>
                   </div>
-                  <div className="pt-2 border-t">
-                    <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
-                      <Monitor className="w-3 h-3" /> Post Match Card
+                </div>
+
+                {session && pairUrl ? (
+                  <div className="space-y-3">
+                    <div className="flex justify-center bg-white rounded-lg p-4">
+                      <QRCodeSVG value={pairUrl} size={160} level="M" />
+                    </div>
+                    <p className="text-xs text-center text-muted-foreground">
+                      {isPaired ? "Tablet is paired. Scan again to re-pair a new device." : "Scan this QR code on the scorer tablet to pair it."}
                     </p>
                     <div className="flex gap-2">
-                      <Input readOnly value={`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`} className="text-xs h-8" data-testid={`input-post-match-url-${boardNumber}`} />
-                      <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                        onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`); toast({ title: "Post Match URL copied!", description: "Paste into OBS as a Browser Source." }); }}
-                        data-testid={`button-copy-post-match-${boardNumber}`}
+                      <Input readOnly value={pairUrl} className="text-xs h-8" data-testid={`input-pair-url-${boardNumber}`} />
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        className="h-8 w-8 shrink-0"
+                        onClick={() => {
+                          navigator.clipboard.writeText(pairUrl);
+                          toast({ title: `Pairing link copied!` });
+                        }}
+                        data-testid={`button-copy-pair-${boardNumber}`}
                       >
                         <Copy className="w-3 h-3" />
                       </Button>
-                      <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
-                        onClick={() => setOverlaySettingsBoard(boardNumber)}
-                        data-testid={`button-post-match-settings-${boardNumber}`}
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        className="h-8 w-8 shrink-0 text-destructive"
+                        onClick={() => deleteSession.mutate(session.id)}
+                        data-testid={`button-delete-session-${boardNumber}`}
                       >
-                        <Settings className="w-3 h-3" />
+                        <Trash2 className="w-3 h-3" />
                       </Button>
                     </div>
                   </div>
+                ) : (
+                  <Button
+                    className="w-full"
+                    variant="outline"
+                    onClick={() => createSession.mutate(boardNumber)}
+                    disabled={createSession.isPending}
+                    data-testid={`button-create-scorer-${boardNumber}`}
+                  >
+                    {createSession.isPending ? (
+                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    ) : (
+                      <QrCode className="w-4 h-4 mr-2" />
+                    )}
+                    Create Scorer Tablet for Board {boardNumber}
+                  </Button>
+                )}
+
+                {spectatorUrl && (
+                  <div className="pt-2 border-t">
+                    <p className="text-xs text-muted-foreground mb-1">Spectator view (read-only):</p>
+                    <div className="flex gap-2">
+                      <Input readOnly value={spectatorUrl} className="text-xs h-8" data-testid={`input-spectator-url-${boardNumber}`} />
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        className="h-8 w-8 shrink-0"
+                        onClick={() => {
+                          navigator.clipboard.writeText(spectatorUrl);
+                          toast({ title: `Spectator link copied!` });
+                        }}
+                        data-testid={`button-copy-spectator-${boardNumber}`}
+                      >
+                        <Copy className="w-3 h-3" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t">
+                  <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
+                    <Radio className="w-3 h-3" /> OBS Overlay
+                  </p>
+                  <div className="flex gap-2">
+                    <Input readOnly value={overlayUrl} className="text-xs h-8" data-testid={`input-overlay-url-${boardNumber}`} />
+                    <Button
+                      size="icon"
+                      variant="outline"
+                      className="h-8 w-8 shrink-0"
+                      onClick={() => {
+                        navigator.clipboard.writeText(overlayUrl);
+                        toast({ title: "OBS URL copied!", description: "Paste this into OBS as a Browser Source." });
+                      }}
+                      data-testid={`button-copy-overlay-${boardNumber}`}
+                    >
+                      <Copy className="w-3 h-3" />
+                    </Button>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        );
-        })()
-        }
+                <div className="pt-2 border-t">
+                  <p className="text-xs text-muted-foreground mb-1 flex items-center gap-1">
+                    <Monitor className="w-3 h-3" /> Post Match Card
+                  </p>
+                  <div className="flex gap-2">
+                    <Input readOnly value={`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`} className="text-xs h-8" data-testid={`input-post-match-url-${boardNumber}`} />
+                    <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
+                      onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/post-match-overlay/${tournament.id}/${boardNumber}`); toast({ title: "Post Match URL copied!", description: "Paste into OBS as a Browser Source." }); }}
+                      data-testid={`button-copy-post-match-${boardNumber}`}
+                    >
+                      <Copy className="w-3 h-3" />
+                    </Button>
+                    <Button size="icon" variant="outline" className="h-8 w-8 shrink-0"
+                      onClick={() => setOverlaySettingsBoard(boardNumber)}
+                      data-testid={`button-post-match-settings-${boardNumber}`}
+                    >
+                      <Settings className="w-3 h-3" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </DialogContent>
     </Dialog>
     <PostMatchOverlaySettings

@@ -222,6 +222,17 @@ export default function BoardView() {
       </div>
 
       <div className="container max-w-3xl mx-auto px-4 pb-12 space-y-6">
+        {tournament.status === 'NOT_STARTED' && (
+          <Card className="border-2 border-primary/30 border-dashed" data-testid="card-board-prestart">
+            <CardContent className="py-12 text-center space-y-2">
+              <h2 className="text-xl font-bold">Waiting for tournament to start</h2>
+              <p className="text-muted-foreground text-sm">
+                Matches for Board {boardNum} will appear automatically once the tournament starts.
+              </p>
+            </CardContent>
+          </Card>
+        )}
+
         {currentMatch && (
           <Card className={currentMatchIsBronze ? "border-2 border-orange-800 shadow-xl overflow-hidden" : isConsolationRound(currentMatch.roundKey) ? "border-2 border-amber-500 shadow-xl overflow-hidden" : "border-2 border-primary shadow-xl overflow-hidden"} data-testid="card-current-match">
             <CardHeader className={currentMatchIsBronze ? "bg-orange-700/10 border-b pb-3" : isConsolationRound(currentMatch.roundKey) ? "bg-amber-500/10 border-b pb-3" : "bg-primary/10 border-b pb-3"}>
@@ -372,44 +383,46 @@ export default function BoardView() {
           </Card>
         )}
 
-        <Card className="border-t-4 border-t-primary shadow-xl" data-testid="card-standings">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Trophy className="w-5 h-5 text-yellow-500" />
-              {group.name} Standings
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-[50px]">#</TableHead>
-                  <TableHead>Player</TableHead>
-                  <TableHead className="text-center">P</TableHead>
-                  <TableHead className="text-center">W</TableHead>
-                  <TableHead className="text-center">L</TableHead>
-                  <TableHead className="text-center">Diff</TableHead>
-                  <TableHead className="text-right font-bold">Pts</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {standings.map((player, idx) => (
-                  <TableRow key={player.id} className={idx === 0 ? "bg-yellow-50 dark:bg-yellow-900/10" : ""} data-testid={`row-standing-${player.id}`}>
-                    <TableCell className="font-medium text-muted-foreground">{idx + 1}</TableCell>
-                    <TableCell className="font-bold">{player.name}</TableCell>
-                    <TableCell className="text-center">{player.played}</TableCell>
-                    <TableCell className="text-center text-green-600">{player.won}</TableCell>
-                    <TableCell className="text-center text-red-500">{player.lost}</TableCell>
-                    <TableCell className="text-center font-mono">
-                      {player.diff > 0 ? `+${player.diff}` : player.diff}
-                    </TableCell>
-                    <TableCell className="text-right font-bold text-primary text-lg">{player.pts}</TableCell>
+        {tournament.status !== 'NOT_STARTED' && (
+          <Card className="border-t-4 border-t-primary shadow-xl" data-testid="card-standings">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Trophy className="w-5 h-5 text-yellow-500" />
+                {group.name} Standings
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-[50px]">#</TableHead>
+                    <TableHead>Player</TableHead>
+                    <TableHead className="text-center">P</TableHead>
+                    <TableHead className="text-center">W</TableHead>
+                    <TableHead className="text-center">L</TableHead>
+                    <TableHead className="text-center">Diff</TableHead>
+                    <TableHead className="text-right font-bold">Pts</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
+                </TableHeader>
+                <TableBody>
+                  {standings.map((player, idx) => (
+                    <TableRow key={player.id} className={idx === 0 ? "bg-yellow-50 dark:bg-yellow-900/10" : ""} data-testid={`row-standing-${player.id}`}>
+                      <TableCell className="font-medium text-muted-foreground">{idx + 1}</TableCell>
+                      <TableCell className="font-bold">{player.name}</TableCell>
+                      <TableCell className="text-center">{player.played}</TableCell>
+                      <TableCell className="text-center text-green-600">{player.won}</TableCell>
+                      <TableCell className="text-center text-red-500">{player.lost}</TableCell>
+                      <TableCell className="text-center font-mono">
+                        {player.diff > 0 ? `+${player.diff}` : player.diff}
+                      </TableCell>
+                      <TableCell className="text-right font-bold text-primary text-lg">{player.pts}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        )}
 
         {completedMatches.length > 0 && (
           <Card data-testid="card-completed-matches">

@@ -2350,9 +2350,14 @@ export async function registerRoutes(
       }
 
       // Clean up any stale pre-start groups/matches/BYEs before generating atomically.
+      // Preserve paired board_sessions and overlay settings created during pre-start setup!
       clearLiveScoringForTournament(id);
       if (existingMatches.length > 0 || existingGroups.length > 0) {
-        await storage.resetTournamentData(id);
+        if (typeof (storage as any).clearTournamentFixtures === "function") {
+          await (storage as any).clearTournamentFixtures(id);
+        } else {
+          await storage.resetTournamentData(id);
+        }
       }
       for (const staleBye of existingByes) {
         await storage.deletePlayer(staleBye.id);
@@ -2404,7 +2409,20 @@ export async function registerRoutes(
         settings: { ...settings, targetCapacity: capacity },
       });
 
+      const [startedGroups, startedMatches] = await Promise.all([
+        storage.getGroupsByTournamentId(id),
+        storage.getMatchesByTournamentId(id),
+      ]);
+      const startedBoardCount = getTournamentBoardCount(
+        startedGroups,
+        { ...settings, targetCapacity: capacity },
+        startedMatches,
+      );
+
       emitTournamentUpdate(id, updatedTournament?.shareToken || null, updatedTournament);
+      for (let bn = 1; bn <= startedBoardCount; bn++) {
+        emitBoardMatchUpdate(id, bn, { type: "tournament_started", tournamentId: id, boardNumber: bn });
+      }
       res.json({
         tournament: updatedTournament,
         alreadyStarted: false,
@@ -2415,7 +2433,11 @@ export async function registerRoutes(
       console.error("Failed to start tournament:", err);
       if (generationStarted) {
         try {
-          await storage.resetTournamentData(id);
+          if (typeof (storage as any).clearTournamentFixtures === "function") {
+            await (storage as any).clearTournamentFixtures(id);
+          } else {
+            await storage.resetTournamentData(id);
+          }
           for (const bye of createdByes) {
             await storage.deletePlayer(bye.id);
           }
@@ -3177,8 +3199,17 @@ export async function registerRoutes(
       if (!(await isAuthorizedForTournament(tournament, (req.user as any).id, !!(req.user as any).isSuperUser))) return res.status(401).json({ message: "Unauthorized" });
 
       const { boardNumber } = req.body;
-      if (!boardNumber || typeof boardNumber !== 'number') {
-        return res.status(400).json({ message: "boardNumber is required" });
+      if (!boardNumber || typeof boardNumber !== 'number' || !Number.isInteger(boardNumber) || boardNumber < 1) {
+        return res.status(400).json({ message: "Valid boardNumber is required" });
+      }
+
+      const [groupsList, matchesList] = await Promise.all([
+        storage.getGroupsByTournamentId(tournamentId),
+        storage.getMatchesByTournamentId(tournamentId),
+      ]);
+      const totalBoards = getTournamentBoardCount(groupsList, tournament.settings as TournamentSettings, matchesList);
+      if (boardNumber > totalBoards) {
+        return res.status(400).json({ message: `Board ${boardNumber} exceeds configured boards (${totalBoards}).` });
       }
 
       const existingSessions = await storage.getBoardSessionsByTournamentId(tournamentId);
@@ -3327,8 +3358,45 @@ export async function registerRoutes(
       }
 
       const sortedGroups = groupsList.sort((a, b) => a.name.localeCompare(b.name));
-      const isKnockoutOnly = sortedGroups.length === 0;
       const boardSettings = (tournament.settings as any) || {};
+      const totalBoards = getTournamentBoardCount(sortedGroups, boardSettings, allMatches);
+
+      if (boardNumber < 1 || boardNumber > totalBoards) {
+        return res.status(404).json({
+          message: `Board ${boardNumber} is no longer active for this tournament (${totalBoards} board${totalBoards === 1 ? "" : "s"} configured).`,
+          boardRemoved: true,
+        });
+      }
+
+      if (tournament.status === 'NOT_STARTED') {
+        const preStartBoardRotation =
+          boardSettings.groupScheduleMode === 'board_rotation' &&
+          Number.isInteger(boardSettings.numberOfBoards) &&
+          boardSettings.numberOfBoards > 0;
+        let preStartGroupName = `Board ${boardNumber}`;
+        if (tournament.type === 'MULTI_STAGE' || tournament.type === 'ROUND_ROBIN') {
+          if (preStartBoardRotation) {
+            const letterA = String.fromCharCode(65 + (boardNumber - 1) * 2);
+            const letterB = String.fromCharCode(65 + (boardNumber - 1) * 2 + 1);
+            preStartGroupName = `Groups ${letterA} & ${letterB}`;
+          } else {
+            const letter = String.fromCharCode(65 + (boardNumber - 1));
+            preStartGroupName = `Group ${letter}`;
+          }
+        }
+        return res.json({
+          tournament,
+          group: { id: 0, name: preStartGroupName },
+          boardNumber,
+          totalBoards,
+          groupStageProgress: { total: 0, completed: 0, remaining: 0, isComplete: false },
+          players: [],
+          matches: [],
+          accessToken: req.boardSession.accessToken,
+        });
+      }
+
+      const isKnockoutOnly = sortedGroups.length === 0;
       const isBoardRotation = !isKnockoutOnly &&
         boardSettings.groupScheduleMode === 'board_rotation' &&
         boardSettings.numberOfBoards > 0 &&
@@ -3391,7 +3459,6 @@ export async function registerRoutes(
               getEffectiveMatchBoardNumber(match, allMatches, sortedGroups, boardSettings) === boardNumber,
           )
         : [];
-      const totalBoards = getTournamentBoardCount(sortedGroups, boardSettings, allMatches);
 
       const boardMatches = [...groupMatches, ...guestGroupMatches, ...knockoutBoardMatches]
         .map(match => {
@@ -3468,6 +3535,13 @@ export async function registerRoutes(
           storage.getGroupsByTournamentId(tournamentId),
           storage.getTournament(tournamentId),
         ]);
+        if (!tournament || tournament.status === 'NOT_STARTED') {
+          return { error: { status: 409, message: "Tournament has not started yet" } };
+        }
+        const totalBoardsForStart = getTournamentBoardCount(groups, tournament.settings as TournamentSettings, allMatches);
+        if (boardNumber < 1 || boardNumber > totalBoardsForStart) {
+          return { error: { status: 403, message: "This board is no longer configured for this tournament" } };
+        }
         if (!match) return { error: { status: 404, message: "Match not found" } };
         if (match.tournamentId !== tournamentId) {
           return { error: { status: 403, message: "Match does not belong to this tournament" } };
@@ -4594,6 +4668,150 @@ export async function registerRoutes(
       });
     } catch (err) {
       console.error("Live overlay error:", err);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Board-stable public live overlay endpoint — works before tournament starts (WAITING/idle)
+  // and automatically tracks the live / most recently completed match on this board.
+  app.get('/api/tournaments/:id/boards/:boardNumber/live', async (req, res) => {
+    try {
+      const tournamentId = parseInt(req.params.id, 10);
+      const boardNumber = parseInt(req.params.boardNumber, 10);
+      if (isNaN(tournamentId) || isNaN(boardNumber) || boardNumber < 1) {
+        return res.status(400).json({ message: "Invalid tournament or board number" });
+      }
+
+      const tournament = await storage.getTournament(tournamentId);
+      if (!tournament) return res.status(404).json({ message: "Tournament not found" });
+
+      const [playersList, groupsList, allMatches] = await Promise.all([
+        storage.getPlayersByTournamentId(tournamentId),
+        storage.getGroupsByTournamentId(tournamentId),
+        storage.getMatchesByTournamentId(tournamentId),
+      ]);
+
+      const sortedGroups = groupsList.sort((a, b) => a.name.localeCompare(b.name));
+      const settings = (tournament.settings || {}) as TournamentSettings;
+      const totalBoards = getTournamentBoardCount(sortedGroups, settings, allMatches);
+
+      if (tournament.status === "NOT_STARTED" || allMatches.length === 0) {
+        return res.json({
+          matchId: null,
+          status: "WAITING",
+          tournamentStatus: tournament.status,
+          tournamentName: tournament.name,
+          boardNumber,
+          totalBoards,
+          roundLabel: `Board ${boardNumber}`,
+          formatLabel: "Waiting for tournament to start",
+          bestOf: 0,
+          matchNumber: 0,
+          useSets: !!(settings as any)?.useSets,
+          winnerId: null,
+          nextMatchId: null,
+          playerA: null,
+          playerB: null,
+          scoreA: 0,
+          scoreB: 0,
+          live: null,
+        });
+      }
+
+      const boardMatches = allMatches.filter(
+        m => getEffectiveMatchBoardNumber(m, allMatches, sortedGroups, settings) === boardNumber,
+      );
+
+      // Priority:
+      // 1. Active IN_PROGRESS match on this board (prefer one with live scoring cache)
+      // 2. Most recently COMPLETED match on this board (for winner panel)
+      // 3. Otherwise WAITING (transparent idle state)
+      const inProgressMatches = boardMatches.filter(m => m.status === "IN_PROGRESS");
+      const activeMatch =
+        inProgressMatches.find(m => liveScoringCache.has(m.id)) ||
+        inProgressMatches[0] ||
+        null;
+
+      let targetMatch = activeMatch;
+      if (!targetMatch) {
+        const completedOnBoard = boardMatches
+          .filter(m => m.status === "COMPLETED" && m.playerAId && m.playerBId)
+          .filter(m => {
+            const pA = playersList.find(p => p.id === m.playerAId);
+            const pB = playersList.find(p => p.id === m.playerBId);
+            return !isByePlayer(pA) && !isByePlayer(pB);
+          })
+          .sort((a, b) => (b.order ?? 0) - (a.order ?? 0) || b.id - a.id);
+        targetMatch = completedOnBoard[0] || null;
+      }
+
+      if (!targetMatch) {
+        return res.json({
+          matchId: null,
+          status: "WAITING",
+          tournamentStatus: tournament.status,
+          tournamentName: tournament.name,
+          boardNumber,
+          totalBoards,
+          roundLabel: `Board ${boardNumber}`,
+          formatLabel: "Match",
+          bestOf: 0,
+          matchNumber: 0,
+          useSets: !!(settings as any)?.useSets,
+          winnerId: null,
+          nextMatchId: null,
+          playerA: null,
+          playerB: null,
+          scoreA: 0,
+          scoreB: 0,
+          live: null,
+        });
+      }
+
+      const playerA = targetMatch.playerAId ? playersList.find(p => p.id === targetMatch.playerAId) || null : null;
+      const playerB = targetMatch.playerBId ? playersList.find(p => p.id === targetMatch.playerBId) || null : null;
+      const liveData = liveScoringCache.get(targetMatch.id) || null;
+
+      const roundMatches = allMatches
+        .filter(m => m.roundKey === targetMatch.roundKey)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const matchNumber = roundMatches.findIndex(m => m.id === targetMatch.id) + 1;
+
+      res.json({
+        matchId: targetMatch.id,
+        status: targetMatch.status,
+        tournamentStatus: tournament.status,
+        tournamentName: tournament.name,
+        boardNumber,
+        totalBoards,
+        roundLabel: getRoundLabel(targetMatch.roundKey || ""),
+        formatLabel: getFormatLabel(targetMatch.bestOf),
+        bestOf: targetMatch.bestOf,
+        matchNumber,
+        useSets: !!(settings as any)?.useSets,
+        winnerId: targetMatch.winnerId ?? null,
+        nextMatchId: null,
+        playerA: playerA ? { id: playerA.id, name: playerA.name } : null,
+        playerB: playerB ? { id: playerB.id, name: playerB.name } : null,
+        scoreA: targetMatch.scoreA || 0,
+        scoreB: targetMatch.scoreB || 0,
+        live: liveData ? {
+          remainingA: liveData.remainingA,
+          remainingB: liveData.remainingB,
+          currentThrower: liveData.currentThrower,
+          legStartingThrower: liveData.legStartingThrower ?? null,
+          legsWonA: liveData.legsWonA,
+          legsWonB: liveData.legsWonB,
+          avgA: liveData.avgA,
+          avgB: liveData.avgB,
+          lastScoreA: liveData.lastScoreA ?? null,
+          lastScoreB: liveData.lastScoreB ?? null,
+          dartsA: liveData.dartsA,
+          dartsB: liveData.dartsB,
+        } : null,
+      });
+    } catch (err) {
+      console.error("Board live overlay error:", err);
       res.status(500).json({ message: "Internal server error" });
     }
   });

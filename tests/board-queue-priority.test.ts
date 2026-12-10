@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   areAllGroupMatchesComplete,
+  getConfiguredTournamentBoardCount,
   getGroupStageProgress,
   selectBoardPendingQueue,
 } from "../shared/board-queue";
@@ -100,4 +101,17 @@ test("standalone knockout (no group matches) has knockout unlocked immediately",
   ];
   assert.equal(areAllGroupMatchesComplete(koOnly), true);
   assert.equal(selectBoardPendingQueue(koOnly, { boardNumber: 1 }).nextUpMatch?.id, 10);
+});
+
+test("getConfiguredTournamentBoardCount resolves configured boards before any groups or matches exist", () => {
+  // Multi-Stage standard: 4 groups -> 4 boards pre-start
+  assert.equal(getConfiguredTournamentBoardCount("MULTI_STAGE", { groupCount: 4, groupScheduleMode: "standard" }, 0, []), 4);
+  // Multi-Stage board rotation: 4 groups / 2 boards -> 2 boards pre-start
+  assert.equal(getConfiguredTournamentBoardCount("MULTI_STAGE", { groupCount: 4, numberOfBoards: 2, groupScheduleMode: "board_rotation" }, 0, []), 2);
+  // Round Robin: 3 groups -> 3 boards pre-start
+  assert.equal(getConfiguredTournamentBoardCount("ROUND_ROBIN", { groupCount: 3 }, 0, []), 3);
+  // Knockout-only: numBoards -> 2 boards pre-start
+  assert.equal(getConfiguredTournamentBoardCount("KNOCKOUT", { numBoards: 2 }, 0, []), 2);
+  // Active tournament with 4 generated groups in board rotation -> 2 boards
+  assert.equal(getConfiguredTournamentBoardCount("MULTI_STAGE", { groupCount: 4, numberOfBoards: 2, groupScheduleMode: "board_rotation" }, 4, []), 2);
 });
